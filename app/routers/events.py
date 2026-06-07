@@ -1,9 +1,11 @@
+from fastapi import HTTPException
 from fastapi import APIRouter
 from fastapi import Depends
 from sqlalchemy.orm import Session
 
 from app.crud.events import create_event
 from app.crud.events import get_events_by_user
+from app.crud.events import get_event_by_id
 from app.dependencies import get_db
 from app.dependencies import get_current_user
 from app.schemas.schemas import EventCreate
@@ -51,3 +53,32 @@ def get_my_events(
         db,
         current_user.id,
     )
+
+
+@router.get(
+    "/{event_id}",
+    response_model=EventResponse,
+)
+def get_event(
+    event_id: int,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    event = get_event_by_id(
+        db,
+        event_id,
+    )
+
+    if not event:
+        raise HTTPException(
+            status_code=404,
+            detail="Event not found",
+        )
+
+    if event.user_id != current_user.id:
+        raise HTTPException(
+            status_code=403,   #Logged in but forbidden (ex: when tok valid but trying to access other's events)
+            detail="Access denied",
+        )
+
+    return event
