@@ -2,7 +2,7 @@ from sqlalchemy.orm import Session
 
 from app.models.models import User
 
-
+#prevents duplicate emails
 def get_user_by_email(
     db: Session,
     email: str,
@@ -13,7 +13,7 @@ def get_user_by_email(
         .first()
     )
 
-
+#prevents duplicate usernames
 def get_user_by_username(
     db: Session,
     username: str,
