@@ -4,6 +4,8 @@ from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import EmailStr
 
+from app.enums import SeverityLevel
+
 # (API layer)
 # to define the http request and response bodies 
 
@@ -31,14 +33,14 @@ class UserResponse(BaseModel):
 # Event Schemas
 class EventCreate(BaseModel):
     source: str
-    severity: str
+    severity: SeverityLevel
     message: str
 
 
 class EventResponse(BaseModel):
     id: int
     source: str
-    severity: str
+    severity: SeverityLevel
     message: str
     timestamp: datetime
     user_id: int
