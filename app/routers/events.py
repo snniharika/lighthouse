@@ -42,16 +42,22 @@ def ingest_event(
 
 
 @router.get(
-    "", # since router already has prefix= "/events"
-    response_model=List[EventResponse],
+    "",
+    response_model=list[EventResponse],
 )
 def get_my_events(
-    current_user=Depends(get_current_user),
+    severity: str | None = None,
+    source: str | None = None,
+    current_user=Depends(
+        get_current_user
+    ),
     db: Session = Depends(get_db),
 ):
     return get_events_by_user(
-        db,
-        current_user.id,
+        db=db,
+        user_id=current_user.id,
+        severity=severity,
+        source=source,
     )
 
 

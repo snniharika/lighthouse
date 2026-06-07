@@ -45,21 +45,30 @@ def get_event_by_id(
 def get_events_by_user(
     db: Session,
     user_id: int,
+    severity: str | None = None,
+    source: str | None = None,
 ):
-    return (
+    query = (
         db.query(Event)
-        .filter(Event.user_id == user_id)
-        .order_by(Event.timestamp.desc())
-        .all()
+        .filter(
+            Event.user_id == user_id
+        )
     )
 
+    if severity:
+        query = query.filter(
+            Event.severity == severity
+        )
 
-def get_event_by_id(
-    db: Session,
-    event_id: int,
-):
+    if source:
+        query = query.filter(
+            Event.source == source
+        )
+
     return (
-        db.query(Event)
-        .filter(Event.id == event_id)
-        .first()
+        query
+        .order_by(
+            Event.timestamp.desc()
+        )
+        .all()
     )
