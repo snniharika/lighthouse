@@ -13,6 +13,9 @@ class UserCreate(BaseModel):
     email: EmailStr
     password: str
 
+class UserLogin(BaseModel):
+    username: str
+    password: str
 
 class UserResponse(BaseModel):
     id: int
@@ -43,3 +46,7 @@ class EventResponse(BaseModel):
     model_config = ConfigDict(
         from_attributes=True
     )
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str
