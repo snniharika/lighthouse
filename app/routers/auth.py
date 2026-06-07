@@ -12,7 +12,7 @@ from app.crud.user import get_user_by_username
 from app.dependencies import get_db
 from app.schemas.schemas import UserCreate
 from app.schemas.schemas import UserResponse
-from app.schemas.schemas import UserLogin
+from fastapi.security import OAuth2PasswordRequestForm
 from app.schemas.schemas import Token
 
 
@@ -71,12 +71,12 @@ def register(
     response_model=Token,
 )
 def login(
-    user_data: UserLogin,
+    form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ):
     user = get_user_by_username(
         db,
-        user_data.username,
+        form_data.username,
     )
 
     if not user:
@@ -86,7 +86,7 @@ def login(
         )
 
     if not verify_password(
-        user_data.password,
+        form_data.password,
         user.hashed_password,
     ):
         raise HTTPException(
