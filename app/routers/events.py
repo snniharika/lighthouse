@@ -1,6 +1,9 @@
 from fastapi import HTTPException
 from fastapi import APIRouter
 from fastapi import Depends
+from fastapi import Request
+from app.rate_limit import limiter
+
 from sqlalchemy.orm import Session
 
 from datetime import datetime
@@ -24,7 +27,9 @@ router = APIRouter(
     response_model=EventResponse,
     status_code=201,
 )
+@limiter.limit("30/minute")
 def ingest_event(
+    request: Request,
     event_data: EventCreate,
     db: Session = Depends(get_db),
     current_user = Depends(
@@ -40,7 +45,6 @@ def ingest_event(
     )
 
     return event
-
 
 @router.get(
     "",

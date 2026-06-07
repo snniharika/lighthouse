@@ -1,6 +1,9 @@
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
+from fastapi import Request
+from app.rate_limit import limiter
+
 from sqlalchemy.orm import Session
 
 from app.auth_utils import hash_password
@@ -66,11 +69,14 @@ def register(
 
     return user
 
+
 @router.post(
     "/login",
     response_model=Token,
 )
+@limiter.limit("5/minute")
 def login(
+    request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ):
