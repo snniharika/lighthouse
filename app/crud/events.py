@@ -1,5 +1,6 @@
 from sqlalchemy.orm import Session
 from app.models.models import Event
+from datetime import datetime
 
 
 def create_event(
@@ -47,6 +48,8 @@ def get_events_by_user(
     user_id: int,
     severity: str | None = None,
     source: str | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
 ):
     query = (
         db.query(Event)
@@ -63,6 +66,16 @@ def get_events_by_user(
     if source:
         query = query.filter(
             Event.source == source
+        )
+
+    if start_time:
+        query = query.filter(
+            Event.timestamp >= start_time
+        )
+
+    if end_time:
+        query = query.filter(
+            Event.timestamp <= end_time
         )
 
     return (

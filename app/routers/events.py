@@ -3,6 +3,7 @@ from fastapi import APIRouter
 from fastapi import Depends
 from sqlalchemy.orm import Session
 
+from datetime import datetime
 from app.crud.events import create_event
 from app.crud.events import get_events_by_user
 from app.crud.events import get_event_by_id
@@ -48,6 +49,8 @@ def ingest_event(
 def get_my_events(
     severity: str | None = None,
     source: str | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
     current_user=Depends(
         get_current_user
     ),
@@ -58,6 +61,8 @@ def get_my_events(
         user_id=current_user.id,
         severity=severity,
         source=source,
+        start_time=start_time,
+        end_time=end_time,
     )
 
 
