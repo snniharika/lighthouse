@@ -50,6 +50,8 @@ def get_events_by_user(
     source: str | None = None,
     start_time: datetime | None = None,
     end_time: datetime | None = None,
+    skip: int = 0,
+    limit: int = 20,
 ):
     query = (
         db.query(Event)
@@ -83,5 +85,7 @@ def get_events_by_user(
         .order_by(
             Event.timestamp.desc()
         )
+        .offset(skip)
+        .limit(limit)
         .all()
     )

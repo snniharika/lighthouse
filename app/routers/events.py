@@ -55,6 +55,8 @@ def get_my_events(
     source: str | None = None,
     start_time: datetime | None = None,
     end_time: datetime | None = None,
+    skip: int = 0,
+    limit: int = 20,
     current_user=Depends(
         get_current_user
     ),
@@ -67,6 +69,8 @@ def get_my_events(
         source=source,
         start_time=start_time,
         end_time=end_time,
+        skip=skip,
+        limit=limit,
     )
 
 
