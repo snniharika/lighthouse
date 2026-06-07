@@ -40,3 +40,15 @@ def get_event_by_id(
         .filter(Event.id == event_id)
         .first()
     )
+
+
+def get_events_by_user(
+    db: Session,
+    user_id: int,
+):
+    return (
+        db.query(Event)
+        .filter(Event.user_id == user_id)
+        .order_by(Event.timestamp.desc())
+        .all()
+    )
