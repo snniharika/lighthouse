@@ -2,6 +2,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 
+from jose import JWTError
 from jose import jwt
 from passlib.context import CryptContext
 # has methods like hash and verify for passwords
@@ -62,3 +63,25 @@ def create_access_token(
 #nbf = Not Before
 
 #Token Data + Secret Key=Digital Signature
+
+def verify_access_token(
+    token: str,
+):
+    try:
+        payload = jwt.decode(
+            token,
+            SECRET_KEY,
+            algorithms=[ALGORITHM],
+        )
+
+        username = payload.get(
+            "sub"
+        )
+
+        if username is None:
+            return None
+
+        return username
+
+    except JWTError:
+        return None
