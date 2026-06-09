@@ -3,7 +3,7 @@ from fastapi import WebSocket
 from fastapi import WebSocketDisconnect
 
 from app.redis_client import get_redis
-
+from app.constants import EVENT_CHANNEL
 
 router = APIRouter(
     tags=["WebSocket"],
@@ -55,7 +55,7 @@ async def websocket_stream(
     pubsub = redis.pubsub()
 
     await pubsub.subscribe(
-        "events"
+        EVENT_CHANNEL
     )
 
     try:
@@ -78,7 +78,7 @@ async def websocket_stream(
     finally:
 
         await pubsub.unsubscribe(
-            "events"
+            EVENT_CHANNEL
         )
 
         await redis.aclose()

@@ -14,6 +14,7 @@ from app.dependencies import get_db
 from app.dependencies import get_current_user
 from app.schemas.schemas import EventCreate
 from app.schemas.schemas import EventResponse
+from app.constants import EVENT_CHANNEL
 
 from typing import List
 
@@ -49,7 +50,7 @@ async def ingest_event(
 
     redis = get_redis()
     await redis.publish(
-        "events",
+        EVENT_CHANNEL,
         json.dumps(
             {
                 "id": event.id,
