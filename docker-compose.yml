@@ -2,6 +2,7 @@ services:
 
   api:
     build: .
+
     container_name: sentinel-api
 
     ports:
@@ -15,6 +16,7 @@ services:
 
     depends_on:
       - db
+      - redis
 
     restart: unless-stopped
 
@@ -31,6 +33,16 @@ services:
 
     volumes:
       - postgres_data:/var/lib/postgresql/data
+
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+
+    container_name: redis
+
+    ports:
+      - "6379:6379"
 
     restart: unless-stopped
 
