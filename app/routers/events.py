@@ -17,6 +17,9 @@ from app.schemas.schemas import EventResponse
 
 from typing import List
 
+import json
+from app.redis_client import get_redis
+
 router = APIRouter(
     prefix="/events",
     tags=["Events"],
@@ -28,7 +31,7 @@ router = APIRouter(
     status_code=201,
 )
 @limiter.limit("30/minute")
-def ingest_event(
+async def ingest_event(
     request: Request,
     event_data: EventCreate,
     db: Session = Depends(get_db),
@@ -43,6 +46,22 @@ def ingest_event(
         message=event_data.message,
         user_id=current_user.id,
     )
+
+    redis = get_redis()
+    await redis.publish(
+        "events",
+        json.dumps(
+            {
+                "id": event.id,
+                "source": event.source,
+                "severity": event.severity,
+                "message": event.message,
+                "timestamp": event.timestamp.isoformat(),
+                "user_id": event.user_id,
+            }
+        ),
+    )
+    await redis.aclose()
 
     return event
 
