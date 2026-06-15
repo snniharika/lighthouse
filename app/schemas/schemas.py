@@ -3,6 +3,8 @@ from datetime import datetime
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import EmailStr
+from app.models.models import AlertSeverity
+from app.models.models import AlertType
 
 from app.enums import SeverityLevel
 
@@ -56,3 +58,21 @@ class Token(BaseModel):
 
 class TokenData(BaseModel):
     username: str | None = None
+
+
+class AlertResponse(BaseModel):
+    id: int
+    alert_type: AlertType
+    severity: AlertSeverity
+    source_identifier: str | None
+    description: str
+    created_at: datetime
+    resolved: bool
+
+    model_config = ConfigDict(
+        from_attributes=True
+    )
+
+
+class AlertResolveResponse(BaseModel):
+    message: str

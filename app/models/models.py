@@ -7,7 +7,8 @@ from sqlalchemy import String
 from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.orm import relationship
-
+from sqlalchemy import Boolean
+from sqlalchemy import Enum
 from app.database import Base
 
 import enum
@@ -104,3 +105,49 @@ class AlertType(str, enum.Enum):
     BRUTE_FORCE = "BRUTE_FORCE"
     API_ABUSE = "API_ABUSE"
     SUSPICIOUS_AUTH = "SUSPICIOUS_AUTH"
+
+
+class Alert(Base):
+    __tablename__ = "alerts"
+
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        index=True,
+    )
+
+    alert_type: Mapped[AlertType] = mapped_column(
+        Enum(AlertType),
+        nullable=False,
+        index=True,
+    )
+
+    severity: Mapped[AlertSeverity] = mapped_column(
+        Enum(AlertSeverity),
+        nullable=False,
+        index=True,
+    )
+
+    source_identifier: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+        index=True,
+    )
+
+    description: Mapped[str] = mapped_column(
+        String(1000),
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+        index=True,
+    )
+
+    resolved: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
