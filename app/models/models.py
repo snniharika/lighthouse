@@ -10,6 +10,7 @@ from sqlalchemy.orm import relationship
 
 from app.database import Base
 
+import enum
 
 class User(Base):
     __tablename__ = "users"
@@ -92,3 +93,14 @@ class Event(Base):
     user: Mapped["User"] = relationship(
         back_populates="events",
     )
+
+class AlertSeverity(str, enum.Enum):
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+class AlertType(str, enum.Enum):
+    BRUTE_FORCE = "BRUTE_FORCE"
+    API_ABUSE = "API_ABUSE"
+    SUSPICIOUS_AUTH = "SUSPICIOUS_AUTH"
