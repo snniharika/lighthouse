@@ -15,7 +15,7 @@ from app.dependencies import get_current_user
 from app.schemas.schemas import EventCreate
 from app.schemas.schemas import EventResponse
 from app.constants import EVENT_CHANNEL
-
+from app.detection.rules import run_all_rules
 from typing import List
 
 import json
@@ -46,6 +46,11 @@ async def ingest_event(
         severity=event_data.severity,
         message=event_data.message,
         user_id=current_user.id,
+    )
+
+    run_all_rules(
+        db=db,
+        event=event,
     )
 
     redis = get_redis()
