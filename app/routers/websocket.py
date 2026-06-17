@@ -4,6 +4,7 @@ from fastapi import WebSocketDisconnect
 
 from app.redis_client import get_redis
 from app.constants import EVENT_CHANNEL
+from app.constants import ALERT_CHANNEL
 
 router = APIRouter(
     tags=["WebSocket"],
@@ -79,6 +80,48 @@ async def websocket_stream(
 
         await pubsub.unsubscribe(
             EVENT_CHANNEL
+        )
+
+        await redis.aclose()
+
+
+@router.websocket("/ws/alerts")
+async def websocket_alerts(
+    websocket: WebSocket,
+):
+    await manager.connect(
+        websocket
+    )
+
+    redis = get_redis()
+
+    pubsub = redis.pubsub()
+
+    await pubsub.subscribe(
+        ALERT_CHANNEL
+    )
+
+    try:
+        async for message in pubsub.listen():
+
+            if (
+                message["type"]
+                == "message"
+            ):
+                await websocket.send_text(
+                    message["data"]
+                )
+
+    except WebSocketDisconnect:
+
+        manager.disconnect(
+            websocket
+        )
+
+    finally:
+
+        await pubsub.unsubscribe(
+            ALERT_CHANNEL
         )
 
         await redis.aclose()
