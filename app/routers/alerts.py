@@ -1,0 +1,80 @@
+from fastapi import APIRouter
+from fastapi import Depends
+from fastapi import HTTPException
+
+from sqlalchemy.orm import Session
+
+from app.dependencies import get_db
+from app.dependencies import get_current_user
+
+from app.crud.alerts import get_alerts
+from app.crud.alerts import get_alert_by_id
+from app.crud.alerts import resolve_alert
+
+from app.schemas.schemas import AlertResponse
+
+
+router = APIRouter(
+    prefix="/alerts",
+    tags=["Alerts"],
+)
+
+
+@router.get(
+    "",
+    response_model=list[AlertResponse],
+)
+def list_alerts(
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return get_alerts(db)
+
+
+@router.get(
+    "/{alert_id}",
+    response_model=AlertResponse,
+)
+def get_alert(
+    alert_id: int,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    alert = get_alert_by_id(
+        db,
+        alert_id,
+    )
+
+    if not alert:
+        raise HTTPException(
+            status_code=404,
+            detail="Alert not found",
+        )
+
+    return alert
+
+
+@router.patch(
+    "/{alert_id}/resolve",
+    response_model=AlertResponse,
+)
+def mark_resolved(
+    alert_id: int,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    alert = get_alert_by_id(
+        db,
+        alert_id,
+    )
+
+    if not alert:
+        raise HTTPException(
+            status_code=404,
+            detail="Alert not found",
+        )
+
+    return resolve_alert(
+        db,
+        alert,
+    )
