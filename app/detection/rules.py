@@ -1,4 +1,5 @@
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 
 from sqlalchemy.orm import Session
@@ -13,6 +14,8 @@ FAILED_LOGIN_MESSAGE = "failed_login"
 
 BRUTE_FORCE_THRESHOLD = 10
 
+BRUTE_FORCE_WINDOW_SECONDS = 60
+
 
 def check_brute_force(
     db: Session,
@@ -22,10 +25,19 @@ def check_brute_force(
     if event.message != FAILED_LOGIN_MESSAGE:
         return
 
+    window_start = (
+        datetime.now(timezone.utc)
+        - timedelta(
+            seconds=BRUTE_FORCE_WINDOW_SECONDS
+        )
+    )
+
     failed_attempts = (
         db.query(Event)
         .filter(
-            Event.message == FAILED_LOGIN_MESSAGE
+            Event.source == event.source,
+            Event.message == FAILED_LOGIN_MESSAGE,
+            Event.timestamp >= window_start,
         )
         .count()
     )
@@ -39,7 +51,9 @@ def check_brute_force(
         severity=AlertSeverity.HIGH,
         source_identifier=event.source,
         description=(
-            f"Detected {failed_attempts} failed login attempts"
+            f"Detected {failed_attempts} failed login attempts "
+            f"from {event.source} within "
+            f"{BRUTE_FORCE_WINDOW_SECONDS} seconds"
         ),
     )
 
