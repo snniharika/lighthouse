@@ -75,3 +75,12 @@ class AlertResponse(BaseModel):
     model_config = ConfigDict(
         from_attributes=True
     )
+
+
+
+class AlertStatsResponse(BaseModel):
+    total_alerts: int
+    resolved_alerts: int
+    unresolved_alerts: int
+    high_severity_alerts: int
+    critical_severity_alerts: int

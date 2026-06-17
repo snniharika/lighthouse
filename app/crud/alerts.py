@@ -9,7 +9,7 @@ from app.constants import ALERT_CHANNEL
 
 import json
 import asyncio
-
+from sqlalchemy import func
 
 def create_alert(
     db: Session,
@@ -84,3 +84,45 @@ def resolve_alert(
     db.refresh(alert)
 
     return alert
+
+
+def get_alert_stats(
+    db: Session,
+):
+    total_alerts = db.query(Alert).count()
+
+    resolved_alerts = (
+        db.query(Alert)
+        .filter(Alert.resolved == True)
+        .count()
+    )
+
+    unresolved_alerts = (
+        db.query(Alert)
+        .filter(Alert.resolved == False)
+        .count()
+    )
+
+    high_severity_alerts = (
+        db.query(Alert)
+        .filter(
+            Alert.severity == AlertSeverity.HIGH
+        )
+        .count()
+    )
+
+    critical_severity_alerts = (
+        db.query(Alert)
+        .filter(
+            Alert.severity == AlertSeverity.CRITICAL
+        )
+        .count()
+    )
+
+    return {
+        "total_alerts": total_alerts,
+        "resolved_alerts": resolved_alerts,
+        "unresolved_alerts": unresolved_alerts,
+        "high_severity_alerts": high_severity_alerts,
+        "critical_severity_alerts": critical_severity_alerts,
+    }

@@ -10,9 +10,10 @@ from app.dependencies import get_current_user
 from app.crud.alerts import get_alerts
 from app.crud.alerts import get_alert_by_id
 from app.crud.alerts import resolve_alert
+from app.crud.alerts import get_alert_stats
 
 from app.schemas.schemas import AlertResponse
-
+from app.schemas.schemas import AlertStatsResponse
 
 router = APIRouter(
     prefix="/alerts",
@@ -29,6 +30,17 @@ def list_alerts(
     db: Session = Depends(get_db),
 ):
     return get_alerts(db)
+
+
+@router.get(
+    "/stats",
+    response_model=AlertStatsResponse,
+)
+def alert_stats(
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return get_alert_stats(db)
 
 
 @router.get(
