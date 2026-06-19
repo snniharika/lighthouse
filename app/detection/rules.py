@@ -9,6 +9,8 @@ from app.models.models import AlertSeverity
 from app.models.models import AlertType
 from app.models.models import Event
 
+from app.constants import API_ABUSE_THRESHOLD
+from app.constants import API_ABUSE_WINDOW_SECONDS
 
 FAILED_LOGIN_MESSAGE = "failed_login"
 
@@ -98,6 +100,44 @@ def check_suspicious_auth(
         ),
     )
 
+
+def check_api_abuse(
+    db: Session,
+    event: Event,
+) -> None:
+
+    window_start = (
+        datetime.now(timezone.utc)
+        - timedelta(
+            seconds=API_ABUSE_WINDOW_SECONDS
+        )
+    )
+
+    request_count = (
+        db.query(Event)
+        .filter(
+            Event.source == event.source,
+            Event.timestamp >= window_start,
+        )
+        .count()
+    )
+
+    if request_count != API_ABUSE_THRESHOLD:
+        return
+
+    create_alert(
+        db=db,
+        alert_type=AlertType.API_ABUSE,
+        severity=AlertSeverity.HIGH,
+        source_identifier=event.source,
+        description=(
+            f"Detected {request_count} requests "
+            f"from {event.source} within "
+            f"{API_ABUSE_WINDOW_SECONDS} seconds"
+        ),
+    )
+
+
 def run_all_rules(
     db: Session,
     event: Event,
@@ -109,6 +149,11 @@ def run_all_rules(
     )
 
     check_suspicious_auth(
+        db=db,
+        event=event,
+    )
+
+    check_api_abuse(
         db=db,
         event=event,
     )
