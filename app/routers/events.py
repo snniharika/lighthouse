@@ -15,7 +15,9 @@ from app.dependencies import get_current_user
 from app.schemas.schemas import EventCreate
 from app.schemas.schemas import EventResponse
 from app.constants import EVENT_CHANNEL
+from app.constants import ALERT_CHANNEL
 from app.detection.rules import run_all_rules
+from app.models.models import Alert
 from typing import List
 
 import json
@@ -36,7 +38,7 @@ async def ingest_event(
     request: Request,
     event_data: EventCreate,
     db: Session = Depends(get_db),
-    current_user = Depends(
+    current_user=Depends(
         get_current_user
     ),
 ):
@@ -48,12 +50,35 @@ async def ingest_event(
         user_id=current_user.id,
     )
 
+    redis = get_redis()
+
     run_all_rules(
         db=db,
         event=event,
     )
 
-    redis = get_redis()
+    latest_alert = (
+        db.query(Alert)
+        .order_by(Alert.id.desc())
+        .first()
+    )
+
+    if latest_alert:
+        await redis.publish(
+            ALERT_CHANNEL,
+            json.dumps(
+                {
+                    "id": latest_alert.id,
+                    "alert_type": latest_alert.alert_type.value,
+                    "severity": latest_alert.severity.value,
+                    "source_identifier": latest_alert.source_identifier,
+                    "description": latest_alert.description,
+                    "created_at": latest_alert.created_at.isoformat(),
+                    "resolved": latest_alert.resolved,
+                }
+            ),
+        )
+
     await redis.publish(
         EVENT_CHANNEL,
         json.dumps(
@@ -67,9 +92,12 @@ async def ingest_event(
             }
         ),
     )
+
     await redis.aclose()
 
     return event
+
+
 
 @router.get(
     "",
