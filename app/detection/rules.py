@@ -15,7 +15,9 @@ FAILED_LOGIN_MESSAGE = "failed_login"
 BRUTE_FORCE_THRESHOLD = 10
 
 BRUTE_FORCE_WINDOW_SECONDS = 60
+SUSPICIOUS_AUTH_THRESHOLD = 50
 
+SUCCESSFUL_LOGIN_MESSAGE = "successful_login"
 
 def check_brute_force(
     db: Session,
@@ -58,12 +60,55 @@ def check_brute_force(
     )
 
 
+def check_suspicious_auth(
+    db: Session,
+    event: Event,
+) -> None:
+
+    if event.message != SUCCESSFUL_LOGIN_MESSAGE:
+        return
+
+    window_start = (
+        datetime.now(timezone.utc)
+        - timedelta(hours=24)
+    )
+
+    failed_attempts = (
+        db.query(Event)
+        .filter(
+            Event.source == event.source,
+            Event.message == FAILED_LOGIN_MESSAGE,
+            Event.timestamp >= window_start,
+        )
+        .count()
+    )
+
+    if failed_attempts < SUSPICIOUS_AUTH_THRESHOLD:
+        return
+
+    create_alert(
+        db=db,
+        alert_type=AlertType.SUSPICIOUS_AUTH,
+        severity=AlertSeverity.CRITICAL,
+        source_identifier=event.source,
+        description=(
+            f"Detected successful login after "
+            f"{failed_attempts} failed login attempts "
+            f"from {event.source}"
+        ),
+    )
+
 def run_all_rules(
     db: Session,
     event: Event,
 ) -> None:
 
     check_brute_force(
+        db=db,
+        event=event,
+    )
+
+    check_suspicious_auth(
         db=db,
         event=event,
     )
