@@ -7,6 +7,8 @@ So far the work done is:
 Users can register, log in, and ingest security events. Events are stored in PostgreSQL and can be queried using filters such as severity, source, and time range.
 The platform supports real time event streaming. Newly ingested events are published through Redis Pub/Sub and pushed to connected clients through WebSockets without page refreshes.
 
+The platform now also includes a threat detection engine. Incoming events are evaluated against detection rules that identify suspicious activity patterns such as brute force attacks, suspicious authentication behaviour, and API abuse. When a rule is triggered, an alert is generated, stored in PostgreSQL, and made available through alert management APIs.
+
 ## Tech Stack
 
 * FastAPI
@@ -25,6 +27,8 @@ Users can retrieve only their own events and can apply filtering and pagination 
 event data.
 The platform also supports real time event streaming. When a new event is ingested, it is first stored in PostgreSQL and then published to a Redis Pub/Sub channel. Connected WebSocket clients subscribe to this channel and receive newly created events immediately without requiring page refreshes.
 
+After an event is stored, it is also passed through the detection engine. Detection rules analyze the event and determine whether suspicious behaviour is present. If a rule is triggered, an alert record is created and stored in PostgreSQL. Alert information can then be retrieved through dedicated alert management APIs and alert statistics endpoints.
+
 ## Database Design
 
 The application currently contains two main tables:
@@ -39,11 +43,19 @@ Stores event source, severity, message, timestamp, and the user who created the 
 
 Each user can own multiple events.
 
+### Alerts
+
+Stores generated security alerts including alert type, severity, source identifier, description, creation time, and resolution status.
+
+Alerts are generated automatically by the threat detection engine when suspicious activity patterns are detected.
+
 ## Real-Time Event Streaming
 
 Redis is used as a lightweight message broker for real-time communication. Whenever an event is created, the API publishes the event to a Redis Pub/Sub channel.
 
 The WebSocket endpoint subscribes to this channel and forwards incoming events to connected clients, so that dashboards and monitoring interfaces to receive new events instantly instead of relying on polling.
+
+A separate Redis channel is also used for alert notifications. When a detection rule generates an alert, the alert information is published to the alerts channel. This allows monitoring systems and future dashboard components to receive newly generated alerts in real time.
 
 A health endpoint is added to verify Redis connectivity and ensure messaging layer is working.
 
@@ -52,6 +64,7 @@ A health endpoint is added to verify Redis connectivity and ensure messaging lay
 Passwords are hashed using bcrypt before storage.
 JWT authentication is used for protected endpoints.
 Rate limiting is enabled on login and event ingestion endpoints to reduce abuse.
+Threat detection rules add an additional layer of security monitoring by automatically identifies suspicious behaviour patterns and generates alerts for investigation.
 
 ## Design Decisions
 
@@ -73,9 +86,18 @@ Rate limiting is enabled on login and event ingestion endpoints to reduce abuse.
 
 * WebSockets used instead of polling because they let clients to receive updates immediately while reducing unnecessary HTTP requests.
 
+* A dedicated Alerts table to separate security findings from raw event data and make alert management simpler.
+
+* Threat detection logic since independent rule functions so that new detection rules can be added without modifying event ingestion logic.
+
+* Alert severity and alert type are implemented using enums to ensure consistency across the application.
+
+* Alert statistics endpoints for quick operational visibility into overall security of the system.
+
+* Redis Pub/Sub is reused for alert distribution so that future dashboard or monitoring systems can receive alert notifications in real time.
 
 ## Future Work
 
-The next phase will implement threat detection logic to identify suspicious patterns like repeated failed login attempts and other potential malicious activity.
+The next phase will focus on operational monitoring and observability improvements.
 
 Future phases will also include background task processing with Celery, Elasticsearch based search capabilities and monitoring through Prometheus and Grafana.
