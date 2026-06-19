@@ -8,6 +8,7 @@ from app.crud.alerts import create_alert
 from app.models.models import AlertSeverity
 from app.models.models import AlertType
 from app.models.models import Event
+from app.models.models import Alert
 
 from app.constants import API_ABUSE_THRESHOLD
 from app.constants import API_ABUSE_WINDOW_SECONDS
@@ -49,6 +50,19 @@ def check_brute_force(
     if failed_attempts != BRUTE_FORCE_THRESHOLD:
         return
 
+    existing_alert = (
+        db.query(Alert)
+        .filter(
+            Alert.alert_type == AlertType.BRUTE_FORCE,
+            Alert.source_identifier == event.source,
+            Alert.resolved == False,
+        )
+        .first()
+    )
+
+    if existing_alert:
+        return
+
     create_alert(
         db=db,
         alert_type=AlertType.BRUTE_FORCE,
@@ -88,6 +102,20 @@ def check_suspicious_auth(
     if failed_attempts < SUSPICIOUS_AUTH_THRESHOLD:
         return
 
+
+    existing_alert = (
+        db.query(Alert)
+        .filter(
+            Alert.alert_type == AlertType.SUSPICIOUS_AUTH,
+            Alert.source_identifier == event.source,
+            Alert.resolved == False,
+        )
+        .first()
+    )
+
+    if existing_alert:
+        return
+
     create_alert(
         db=db,
         alert_type=AlertType.SUSPICIOUS_AUTH,
@@ -123,6 +151,20 @@ def check_api_abuse(
     )
 
     if request_count != API_ABUSE_THRESHOLD:
+        return
+
+
+    existing_alert = (
+        db.query(Alert)
+        .filter(
+            Alert.alert_type == AlertType.API_ABUSE,
+            Alert.source_identifier == event.source,
+            Alert.resolved == False,
+        )
+        .first()
+    )
+
+    if existing_alert:
         return
 
     create_alert(

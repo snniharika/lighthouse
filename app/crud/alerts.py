@@ -4,11 +4,6 @@ from app.models.models import Alert
 from app.models.models import AlertSeverity
 from app.models.models import AlertType
 
-from app.redis_client import get_redis
-from app.constants import ALERT_CHANNEL
-
-import json
-import asyncio
 from sqlalchemy import func
 
 def create_alert(
@@ -28,27 +23,6 @@ def create_alert(
     db.add(alert)
     db.commit()
     db.refresh(alert)
-
-    redis = get_redis()
-
-    asyncio.run(
-        redis.publish(
-            ALERT_CHANNEL,
-            json.dumps(
-                {
-                    "id": alert.id,
-                    "alert_type": alert.alert_type.value,
-                    "severity": alert.severity.value,
-                    "source_identifier": alert.source_identifier,
-                    "description": alert.description,
-                    "created_at": alert.created_at.isoformat(),
-                    "resolved": alert.resolved,
-                }
-            ),
-        )
-    )
-
-    asyncio.run(redis.aclose())
 
     return alert
 
