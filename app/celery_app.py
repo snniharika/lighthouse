@@ -25,3 +25,10 @@ celery_app.conf.update(
     enable_utc=True,
     task_track_started=True,
 )
+
+celery_app.conf.beat_schedule = {
+    "alert-summary-every-5-minutes": {
+        "task": "app.tasks.generate_alert_summary",
+        "schedule": 300.0,
+    },
+}

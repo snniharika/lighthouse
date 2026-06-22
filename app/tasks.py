@@ -10,6 +10,10 @@ from app.detection.rules import run_all_rules
 from app.redis_client import get_redis
 
 from app.constants import ALERT_CHANNEL
+from app.constants import ALERT_SUMMARY_CHANNEL
+
+from datetime import datetime
+from datetime import timedelta
 
 import asyncio
 import json
@@ -88,6 +92,74 @@ async def publish_alert(
                     "resolved": alert.resolved,
                 }
             ),
+        )
+
+    finally:
+        await redis.aclose()
+
+
+@celery_app.task(
+    name="app.tasks.generate_alert_summary"
+)
+def generate_alert_summary():
+
+    db = SessionLocal()
+
+    try:
+
+        five_minutes_ago = (
+            datetime.utcnow()
+            - timedelta(minutes=5)
+        )
+
+        recent_alerts = (
+            db.query(Alert)
+            .filter(
+                Alert.created_at >= five_minutes_ago
+            )
+            .all()
+        )
+
+        summary = {
+            "total_alerts": len(recent_alerts),
+            "high": 0,
+            "critical": 0,
+            "generated_at": (
+                datetime.utcnow()
+                .isoformat()
+            ),
+        }
+
+        for alert in recent_alerts:
+
+            if alert.severity.value == "HIGH":
+                summary["high"] += 1
+
+            elif alert.severity.value == "CRITICAL":
+                summary["critical"] += 1
+
+        asyncio.run(
+            publish_alert_summary(
+                summary
+            )
+        )
+
+        return summary
+
+    finally:
+        db.close()
+
+
+async def publish_alert_summary(
+    summary: dict,
+):
+    redis = get_redis()
+
+    try:
+
+        await redis.publish(
+            ALERT_SUMMARY_CHANNEL,
+            json.dumps(summary),
         )
 
     finally:
