@@ -2,6 +2,7 @@ from fastapi import HTTPException
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import Request
+from fastapi import status
 from app.rate_limit import limiter
 
 from sqlalchemy.orm import Session
@@ -15,10 +16,7 @@ from app.dependencies import get_current_user
 from app.schemas.schemas import EventCreate
 from app.schemas.schemas import EventResponse
 from app.constants import EVENT_CHANNEL
-from app.constants import ALERT_CHANNEL
-from app.detection.rules import run_all_rules
-from app.models.models import Alert
-from typing import List
+from app.tasks import process_event
 
 import json
 from app.redis_client import get_redis
@@ -31,7 +29,7 @@ router = APIRouter(
 @router.post(
     "/ingest",
     response_model=EventResponse,
-    status_code=201,
+    status_code=status.HTTP_202_ACCEPTED,
 )
 @limiter.limit("30/minute")
 async def ingest_event(
@@ -50,34 +48,9 @@ async def ingest_event(
         user_id=current_user.id,
     )
 
+    process_event.delay(event.id)
     redis = get_redis()
 
-    run_all_rules(
-        db=db,
-        event=event,
-    )
-
-    latest_alert = (
-        db.query(Alert)
-        .order_by(Alert.id.desc())
-        .first()
-    )
-
-    if latest_alert:
-        await redis.publish(
-            ALERT_CHANNEL,
-            json.dumps(
-                {
-                    "id": latest_alert.id,
-                    "alert_type": latest_alert.alert_type.value,
-                    "severity": latest_alert.severity.value,
-                    "source_identifier": latest_alert.source_identifier,
-                    "description": latest_alert.description,
-                    "created_at": latest_alert.created_at.isoformat(),
-                    "resolved": latest_alert.resolved,
-                }
-            ),
-        )
 
     await redis.publish(
         EVENT_CHANNEL,
