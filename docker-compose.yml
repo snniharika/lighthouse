@@ -20,6 +20,65 @@ services:
 
     restart: unless-stopped
 
+  celery_worker:
+    build: .
+
+    container_name: sentinel-worker
+
+    command: celery -A app.celery_app worker --loglevel=info
+
+    env_file:
+      - .env
+
+    volumes:
+      - .:/app
+
+    depends_on:
+      - db
+      - redis
+
+    restart: unless-stopped
+
+  celery_beat:
+    build: .
+
+    container_name: sentinel-beat
+
+    command: celery -A app.celery_app beat --loglevel=info
+
+    env_file:
+      - .env
+
+    volumes:
+      - .:/app
+
+    depends_on:
+      - db
+      - redis
+
+    restart: unless-stopped
+
+  flower:
+    build: .
+
+    container_name: sentinel-flower
+
+    command: celery -A app.celery_app flower --port=5555
+
+    ports:
+      - "5555:5555"
+
+    env_file:
+      - .env
+
+    volumes:
+      - .:/app
+
+    depends_on:
+      - redis
+
+    restart: unless-stopped
+
   db:
     image: postgres:16
 
