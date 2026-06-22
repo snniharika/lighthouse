@@ -7,7 +7,9 @@ So far the work done is:
 Users can register, log in, and ingest security events. Events are stored in PostgreSQL and can be queried using filters such as severity, source, and time range.
 The platform supports real time event streaming. Newly ingested events are published through Redis Pub/Sub and pushed to connected clients through WebSockets without page refreshes.
 
-The platform now also includes a threat detection engine. Incoming events are evaluated against detection rules that identify suspicious activity patterns such as brute force attacks, suspicious authentication behaviour, and API abuse. When a rule is triggered, an alert is generated, stored in PostgreSQL, and made available through alert management APIs.
+The platform now also includes a threat detection engine. Incoming events are processed asynchronously using Celery workers. Detection rules identify suspicious activity patterns like brute force attacks, suspicious authentication behaviour, and API abuse. When rule is triggered, alert is generated, stored in PostgreSQL, and it will be available using alert management APIs.
+
+The platform also includes Celery Beat for scheduled background tasks and Flower for monitoring Celery workers and task execution.
 
 ## Tech Stack
 
@@ -17,6 +19,9 @@ The platform now also includes a threat detection engine. Incoming events are ev
 * Alembic
 * Redis
 * WebSockets
+* Celery
+* Celery Beat
+* Flower
 * JWT Authentication
 * Docker Compose
 
@@ -27,7 +32,13 @@ Users can retrieve only their own events and can apply filtering and pagination 
 event data.
 The platform also supports real time event streaming. When a new event is ingested, it is first stored in PostgreSQL and then published to a Redis Pub/Sub channel. Connected WebSocket clients subscribe to this channel and receive newly created events immediately without requiring page refreshes.
 
-After an event is stored, it is also passed through the detection engine. Detection rules analyze the event and determine whether suspicious behaviour is present. If a rule is triggered, an alert record is created and stored in PostgreSQL. Alert information can then be retrieved through dedicated alert management APIs and alert statistics endpoints.
+After an event is stored, a Celery task is queued. API immediately returns a response while a Celery worker processes the event in the background.
+
+The Celery worker retrieves the event from PostgreSQL and executes the detection engine. Detection rules analyze the event and determine whether suspicious behaviour is present. If a rule is triggered, an alert record is created and stored in PostgreSQL. Alert information can then be retrieved through alert management APIs and alert statistics endpoints.
+
+Alert notifications are published through Redis so monitoring systems and future dashboard components can receive alerts in real time.
+
+Celery Beat runs scheduled background tasks independent of API. Periodic task generates alert summaries at fixed intervals for monitoring and reporting.
 
 ## Database Design
 
@@ -55,7 +66,9 @@ Redis is used as a lightweight message broker for real-time communication. Whene
 
 The WebSocket endpoint subscribes to this channel and forwards incoming events to connected clients, so that dashboards and monitoring interfaces to receive new events instantly instead of relying on polling.
 
-A separate Redis channel is also used for alert notifications. When a detection rule generates an alert, the alert information is published to the alerts channel. This allows monitoring systems and future dashboard components to receive newly generated alerts in real time.
+A separate Redis channel is also used for alert notifications. When a Celery worker generates an alert after executing detection rules, the alert information is published to the alerts channel. This allows to receive newly generated alerts in real time.
+
+Redis is also used as the Celery message broker. API places background tasks onto Redis queues and Celery workers work on those tasks asynchronously.
 
 A health endpoint is added to verify Redis connectivity and ensure messaging layer is working.
 
@@ -96,8 +109,18 @@ Threat detection rules add an additional layer of security monitoring by automat
 
 * Redis Pub/Sub is reused for alert distribution so that future dashboard or monitoring systems can receive alert notifications in real time.
 
+* Celery so that threat detection processing runs in background workers instead of inside API requests.
+
+* Redis is used both for Pub/Sub messaging and as the Celery message broker to reduce infrastructure complexity.
+
+* Celery Beat was added for scheduled background processing such as alert summary generation.
+
+* Flower was added to monitor worker activity and task execution.
+
+* Separating event ingestion and detection processing makes the architecture more scalable and similiar to real world systems.
+
 ## Future Work
 
-The next phase will focus on operational monitoring and observability improvements.
+## Future Work
 
-Future phases will also include background task processing with Celery, Elasticsearch based search capabilities and monitoring through Prometheus and Grafana.
+Future phases will focus on search, observability, and monitoring improvements such as Elasticsearch, Prometheus, and Grafana integration.
