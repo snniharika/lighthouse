@@ -7,7 +7,7 @@ So far the work done is:
 Users can register, log in, and ingest security events. Events are stored in PostgreSQL and can be queried using filters such as severity, source, and time range.
 The platform supports real time event streaming. Newly ingested events are published through Redis Pub/Sub and pushed to connected clients through WebSockets without page refreshes.
 
-The platform now also includes a threat detection engine. Incoming events are processed asynchronously using Celery workers. Detection rules identify suspicious activity patterns like brute force attacks, suspicious authentication behaviour, and API abuse. When rule is triggered, alert is generated, stored in PostgreSQL, and it will be available using alert management APIs.
+A threat detection engine is included. Incoming events are processed asynchronously using Celery workers. Detection rules identify suspicious activity patterns like brute force attacks, suspicious authentication behaviour, and API abuse. When rule is triggered, alert is generated, stored in PostgreSQL, and it will be available using alert management APIs.
 
 The platform also includes Celery Beat for scheduled background tasks and Flower for monitoring Celery workers and task execution.
 
@@ -118,8 +118,6 @@ Threat detection rules add an additional layer of security monitoring by automat
 * Flower was added to monitor worker activity and task execution.
 
 * Separating event ingestion and detection processing makes the architecture more scalable and similiar to real world systems.
-
-## Future Work
 
 ## Future Work
 
