@@ -3,7 +3,7 @@ services:
   api:
     build: .
 
-    container_name: sentinel-api
+    container_name: lighthouse-api
 
     ports:
       - "8000:8000"
@@ -23,7 +23,7 @@ services:
   celery_worker:
     build: .
 
-    container_name: sentinel-worker
+    container_name: lighthouse-worker
 
     command: celery -A app.celery_app worker --loglevel=info
 
@@ -42,7 +42,7 @@ services:
   celery_beat:
     build: .
 
-    container_name: sentinel-beat
+    container_name: lighthouse-beat
 
     command: celery -A app.celery_app beat --loglevel=info
 
@@ -61,7 +61,7 @@ services:
   flower:
     build: .
 
-    container_name: sentinel-flower
+    container_name: lighthouse-flower
 
     command: celery -A app.celery_app flower --port=5555
 
@@ -82,7 +82,7 @@ services:
   db:
     image: postgres:16
 
-    container_name: sentinel-db
+    container_name: lighthouse-db
 
     env_file:
       - .env

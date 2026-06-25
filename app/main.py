@@ -9,7 +9,7 @@ from slowapi.middleware import SlowAPIMiddleware
 from app.rate_limit import limiter
 
 app = FastAPI(
-    title="Sentinel API"
+    title="Lighthouse API"
 )
 
 app.state.limiter = limiter

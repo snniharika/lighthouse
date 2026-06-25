@@ -10,7 +10,7 @@ REDIS_URL = os.getenv(
 
 
 celery_app = Celery(
-    "sentinel_worker",
+    "lighthouse_worker",
     broker=REDIS_URL,
     backend=REDIS_URL,
     include=["app.tasks"],

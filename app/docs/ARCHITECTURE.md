@@ -2,7 +2,7 @@
 
 ## Overview
 
-Sentinel(Temporary name) is a security monitoring platform built with FastAPI and PostgreSQL.
+Lighthouse is a security monitoring platform built with FastAPI and PostgreSQL.
 So far the work done is:
 Users can register, log in, and ingest security events. Events are stored in PostgreSQL and can be queried using filters such as severity, source, and time range.
 The platform supports real time event streaming. Newly ingested events are published through Redis Pub/Sub and pushed to connected clients through WebSockets without page refreshes.
