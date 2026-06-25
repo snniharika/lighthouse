@@ -1,5 +1,5 @@
 from app.celery_app import celery_app
-
+from app.es_client import index_event
 from app.database import SessionLocal
 
 from app.models.models import Event
@@ -47,6 +47,17 @@ def process_event(
         run_all_rules(
             db=db,
             event=event,
+        )
+
+        index_event(
+            event_id=event.id,
+            event_data={
+            "source": event.source,
+            "severity": event.severity,
+            "message": event.message,
+            "timestamp": event.timestamp.isoformat(),
+            "user_id": event.user_id,
+            },
         )
 
         alert_count_after = (
