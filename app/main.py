@@ -1,5 +1,5 @@
 from fastapi import FastAPI
-
+from app.es_client import ensure_index
 from app.routers.auth import router as auth_router
 from app.routers.events import router as events_router
 from app.routers.websocket import router as websocket_router
@@ -24,6 +24,10 @@ app.include_router(websocket_router)
 app.include_router(health_router)
 app.include_router(alerts.router)
 
+@app.on_event("startup")
+def startup_event():
+    ensure_index()
+    
 @app.get("/")
 def root():
     return {"status": "running"}
