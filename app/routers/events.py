@@ -1,3 +1,6 @@
+from fastapi import Query
+from app.es_client import search_events
+
 from fastapi import HTTPException
 from fastapi import APIRouter
 from fastapi import Depends
@@ -99,6 +102,36 @@ def get_my_events(
         limit=limit,
     )
 
+
+@router.get(
+    "/search",
+)
+def search_event_logs(
+    q: str | None = Query(
+        default=None,
+    ),
+    severity: str | None = Query(
+        default=None,
+    ),
+    limit: int = Query(
+        default=50,
+        ge=1,
+        le=100,
+    ),
+    current_user=Depends(
+        get_current_user,
+    ),
+):
+    results = search_events(
+        query=q,
+        severity=severity,
+        limit=limit,
+    )
+
+    return {
+        "count": len(results),
+        "results": results,
+    }   
 
 @router.get(
     "/{event_id}",
