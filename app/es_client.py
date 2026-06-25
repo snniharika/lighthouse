@@ -1,0 +1,130 @@
+from dotenv import load_dotenv
+
+from elasticsearch import Elasticsearch
+
+import os
+
+
+load_dotenv()
+
+
+ES_URL = os.getenv(
+    "ELASTICSEARCH_URL"
+)
+
+if ES_URL is None:
+    raise ValueError(
+        "ELASTICSEARCH_URL is not set"
+    )
+
+
+es_client = Elasticsearch(
+    ES_URL,
+)
+
+INDEX_NAME = "lighthouse-events"
+
+
+def ensure_index():
+
+    if es_client.indices.exists(
+        index=INDEX_NAME
+    ):
+        return
+
+    es_client.indices.create(
+        index=INDEX_NAME,
+        mappings={
+            "properties": {
+
+                "source": {
+                    "type": "keyword"
+                },
+
+                "severity": {
+                    "type": "keyword"
+                },
+
+                "message": {
+                    "type": "text"
+                },
+
+                "timestamp": {
+                    "type": "date"
+                },
+
+                "user_id": {
+                    "type": "integer"
+                }
+
+            }
+        },
+    )
+
+
+def index_event(
+    event_id: int,
+    event_data: dict,
+):
+
+    es_client.index(
+        index=INDEX_NAME,
+        id=event_id,
+        document=event_data,
+    )
+
+
+def search_events(
+    query: str | None = None,
+    severity: str | None = None,
+    limit: int = 50,
+):
+
+    must_clauses = []
+
+    if query:
+
+        must_clauses.append(
+            {
+                "match": {
+                    "message": query
+                }
+            }
+        )
+
+    if severity:
+
+        must_clauses.append(
+            {
+                "term": {
+                    "severity": severity
+                }
+            }
+        )
+
+    body = (
+        {
+            "query": {
+                "bool": {
+                    "must": must_clauses
+                }
+            }
+        }
+        if must_clauses
+        else {
+            "query": {
+                "match_all": {}
+            }
+        }
+    )
+
+    result = es_client.search(
+        index=INDEX_NAME,
+        body=body,
+        size=limit,
+    )
+
+    return [
+        hit["_source"]
+        for hit in result["hits"]["hits"]
+    ]
