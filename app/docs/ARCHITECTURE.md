@@ -3,46 +3,48 @@
 ## Overview
 
 Lighthouse is a security monitoring platform built with FastAPI and PostgreSQL.
-So far the work done is:
-Users can register, log in, and ingest security events. Events are stored in PostgreSQL and can be queried using filters such as severity, source, and time range.
-The platform supports real time event streaming. Newly ingested events are published through Redis Pub/Sub and pushed to connected clients through WebSockets without page refreshes.
 
-A threat detection engine is included. Incoming events are processed asynchronously using Celery workers. Detection rules identify suspicious activity patterns like brute force attacks, suspicious authentication behaviour, and API abuse. When rule is triggered, alert is generated, stored in PostgreSQL, and it will be available using alert management APIs.
+Users can register, log in and ingest security events. Events are stored in PostgreSQL and support filtering by severity, source and time range. Also provides real-time event streaming using Redis Pub/Sub and WebSockets.
 
-The platform also includes Celery Beat for scheduled background tasks and Flower for monitoring Celery workers and task execution.
-For efficient log search and analytics, Elasticsearch is integrated into event processing pipeline. After an event is processed by a Celery worker, it is indexed into Elasticsearch. Kibana is connected to Elasticsearch to provide dashboards and visualizations for exploring security events.
+Incoming events are processed asynchronously by Celery workers, where detection rules identify suspicious activity patterns such as brute force attacks, suspicious authentication behaviour and API abuse. When a rule is triggered, an alert is generated and stored in PostgreSQL. Celery Beat handles scheduled background tasks, while Flower monitors worker activity.
+
+For efficient log search and analytics, processed events are indexed into Elasticsearch and visualized through Kibana dashboards.
+
+The platform also includes an observability layer. FastAPI exposes runtime metrics through the /metrics endpoint, Prometheus collects these metrics, Grafana visualizes them through dashboards for monitoring application health and performance.
 
 ## Tech Stack
 
-* FastAPI
-* PostgreSQL
-* SQLAlchemy
-* Alembic
-* Redis
-* WebSockets
-* Celery
-* Celery Beat
-* Flower
-* JWT Authentication
-* Docker Compose
-* Elasticsearch
-* Kibana
+FastAPI
+PostgreSQL
+SQLAlchemy
+Alembic
+Redis
+Celery
+Celery Beat
+Flower
+WebSockets
+Elasticsearch
+Kibana
+Prometheus
+Grafana
+JWT Authentication
+Docker Compose
 
 ## Current Flow
 
-A user registers and logs in to receive a JWT token. Authenticated users can create events through the ingestion endpoint. Events are stored in PostgreSQL and linked to the user who created them. Users can view only their own events.
-Users can retrieve only their own events and can apply filtering and pagination when querying
-event data.
-The platform also supports real time event streaming. When a new event is ingested, it is first stored in PostgreSQL and then published to a Redis Pub/Sub channel. Connected WebSocket clients subscribe to this channel and receive newly created events immediately without requiring page refreshes.
+A user registers and logs in to receive a JWT token. Authenticated users can create events through the ingestion endpoint. Events are stored in PostgreSQL and linked to the user who created them. Users can retrieve only their own events and apply filtering and pagination when querying event data.
 
-After an event is stored, a Celery task is queued. API immediately returns a response while a Celery worker processes the event in the background.
+The platform supports real-time event streaming. When a new event is ingested, it is first stored in PostgreSQL and then published to a Redis Pub/Sub channel. Connected WebSocket clients subscribe to this channel and receive newly created events immediately without requiring page refreshes.
 
-The Celery worker retrieves the event from PostgreSQL and executes the detection engine. Detection rules analyze the event and determine whether suspicious behaviour is present. If a rule is triggered, an alert record is created and stored in PostgreSQL. After the event has been processed, it is also indexed into Elasticsearch so that it can be searched efficiently without querying the relational database. Alert information can then be retrieved through alert management APIs and alert statistics endpoints.
+After an event is stored, a Celery task is queued. The API immediately returns a response while a Celery worker processes the event in the background.
 
-Alert notifications are published through Redis so monitoring systems and future dashboard components can receive alerts in real time.
+The Celery worker retrieves the event from PostgreSQL and executes the detection engine. Detection rules analyze the event and determine whether suspicious behaviour is present. If a rule is triggered, an alert record is created and stored in PostgreSQL. After processing is complete, the event is indexed into Elasticsearch. PostgreSQL remains the primary database while Elasticsearch stores a searchable copy of events. A dedicated search endpoint queries Elasticsearch for full-text search and filtering, and Kibana visualizes indexed event data through dashboards showing event trends, severity distribution, and event sources. Alert information can then be retrieved through alert management APIs and alert statistics endpoints.
 
-Celery Beat runs scheduled background tasks independent of API. Periodic task generates alert summaries at fixed intervals for monitoring and reporting.
-Elasticsearch stores a searchable copy of event data while PostgreSQL remains the primary database. A dedicated search endpoint uses Elasticsearch for full-text event search and filtering. Kibana connects to Elasticsearch and provides dashboards for visualizing event trends, severity distribution and event sources.
+Alert notifications are published through Redis so that monitoring systems and future dashboard components can receive alerts in real time.
+
+Celery Beat runs scheduled background tasks independently of the API. A periodic task generates alert summaries at fixed intervals for monitoring and reporting.
+
+FastAPI also exposes runtime metrics through the `/metrics` endpoint. Prometheus periodically scrapes these metrics and stores them as time-series data. Grafana queries Prometheus and displays dashboards that monitor request traffic, request latency, CPU usage, memory usage, and Python runtime metrics. Monitoring pipeline operates independently of security event processing pipeline.
 
 ## Database Design
 
@@ -82,7 +84,15 @@ Elasticsearch is used as a search engine for event data. Instead of performing f
 
 The application exposes a dedicated search endpoint that queries Elasticsearch and supports searching event messages along with filtering by severity.
 
-Kibana is connected to Elasticsearch to visualize indexed event data. Dashboards can be created to monitor event volume over time, severity distribution and event sources, making it easier to analyze security events.
+Kibana is connected to Elasticsearch to visualize indexed event data through dashboards showing event volume over time, severity distribution and event sources.
+
+## Application Monitoring
+
+Prometheus is used to monitor the Lighthouse application itself rather than security events. The FastAPI application exposes runtime metrics through the `/metrics` endpoint, including HTTP request statistics, request latency, CPU usage, memory usage, and Python runtime information.
+
+Prometheus periodically collects these metrics and stores them as time-series data. Grafana connects to Prometheus and visualizes the collected metrics through dashboards. These dashboards provide an overview of application health and performance while the platform is running.
+
+The monitoring stack is kept separate from the security monitoring pipeline. Elasticsearch and Kibana are responsible for searching and visualizing security events, while Prometheus and Grafana focus on monitoring the application's operational behaviour.
 
 ## Security
 
@@ -101,13 +111,9 @@ Threat detection rules add an additional layer of security monitoring by automat
 
 * Events are linked to users through foreign key so that users can only access their own data.
 
-* Event severity is implemented using enums instead of plain strings to ensure only valid severity level keywords are accepted.
-
 * Basic rate limiting was added to login and event ingestion endpoints so that it prevents single user from flooding API with requests. 
 
 * Filtering and pagination were added early because log data can grow quickly and returning all records at once is a lot of overhead.
-
-* Redis Pub/Sub was chosen to decouple event ingestion from event delivery. Therefore we can have flexible architecture and foundation for future alerting and threat detection features.
 
 * WebSockets used instead of polling because they let clients to receive updates immediately while reducing unnecessary HTTP requests.
 
@@ -115,30 +121,16 @@ Threat detection rules add an additional layer of security monitoring by automat
 
 * Threat detection logic since independent rule functions so that new detection rules can be added without modifying event ingestion logic.
 
-* Alert severity and alert type are implemented using enums to ensure consistency across the application.
-
-* Alert statistics endpoints for quick operational visibility into overall security of the system.
-
-* Redis Pub/Sub is reused for alert distribution so that future dashboard or monitoring systems can receive alert notifications in real time.
-
-* Celery so that threat detection processing runs in background workers instead of inside API requests.
+* Redis Pub/Sub decouples event ingestion and alert distribution from client communication, providing a flexible foundation for real-time updates and future integrations.
 
 * Redis is used both for Pub/Sub messaging and as the Celery message broker to reduce infrastructure complexity.
 
-* Celery Beat was added for scheduled background processing such as alert summary generation.
+* Celery processes threat detection asynchronously so that API requests remain responsive while making the architecture more scalable and similar to real-world systems.
 
-* Flower was added to monitor worker activity and task execution.
-
-* Separating event ingestion and detection processing makes the architecture more scalable and similiar to real world systems.
-
-* Elasticsearch was added as a dedicated search engine instead of using PostgreSQL for full-text log searching because it is optimized for indexing and searching large volumes of event data.
-
-* PostgreSQL remains the source of truth while Elasticsearch stores a searchable copy of events. This separates transactional storage from search functionality.
+* PostgreSQL remains the source of truth while Elasticsearch stores a searchable copy of events optimized for full-text search. This separates transactional storage from search functionality.
 
 * Events are indexed into Elasticsearch by Celery workers after detection processing so that API response times remain fast and search indexing happens asynchronously.
 
 * Kibana was chosen because it integrates directly with Elasticsearch and provides dashboards for exploring indexed security events without building a custom visualization interface.
 
-## Future Work
-
-Future phases will focus on observability and monitoring improvements by integrating Prometheus and Grafana for application metrics, monitoring and performance visualization.
+* Application monitoring was intentionally separated from security monitoring. Elasticsearch and Kibana are responsible for indexing and analyzing security events, while Prometheus and Grafana monitor the health and performance of the Lighthouse application itself.
