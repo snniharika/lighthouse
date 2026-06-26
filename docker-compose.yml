@@ -140,6 +140,35 @@ services:
     depends_on:
       - elasticsearch
 
+    
+  prometheus:
+    image: prom/prometheus:v2.54.1
+
+    container_name: lighthouse-prometheus
+
+    ports:
+      - "9090:9090"
+
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+    depends_on:
+      - api
+
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.1.0
+
+    container_name: lighthouse-grafana
+
+    ports:
+      - "3000:3000"
+
+    depends_on:
+      - prometheus
+
+    restart: unless-stopped
 
 
 volumes:
