@@ -10,6 +10,7 @@ The platform supports real time event streaming. Newly ingested events are publi
 A threat detection engine is included. Incoming events are processed asynchronously using Celery workers. Detection rules identify suspicious activity patterns like brute force attacks, suspicious authentication behaviour, and API abuse. When rule is triggered, alert is generated, stored in PostgreSQL, and it will be available using alert management APIs.
 
 The platform also includes Celery Beat for scheduled background tasks and Flower for monitoring Celery workers and task execution.
+For efficient log search and analytics, Elasticsearch is integrated into event processing pipeline. After an event is processed by a Celery worker, it is indexed into Elasticsearch. Kibana is connected to Elasticsearch to provide dashboards and visualizations for exploring security events.
 
 ## Tech Stack
 
@@ -24,6 +25,8 @@ The platform also includes Celery Beat for scheduled background tasks and Flower
 * Flower
 * JWT Authentication
 * Docker Compose
+* Elasticsearch
+* Kibana
 
 ## Current Flow
 
@@ -34,11 +37,12 @@ The platform also supports real time event streaming. When a new event is ingest
 
 After an event is stored, a Celery task is queued. API immediately returns a response while a Celery worker processes the event in the background.
 
-The Celery worker retrieves the event from PostgreSQL and executes the detection engine. Detection rules analyze the event and determine whether suspicious behaviour is present. If a rule is triggered, an alert record is created and stored in PostgreSQL. Alert information can then be retrieved through alert management APIs and alert statistics endpoints.
+The Celery worker retrieves the event from PostgreSQL and executes the detection engine. Detection rules analyze the event and determine whether suspicious behaviour is present. If a rule is triggered, an alert record is created and stored in PostgreSQL. After the event has been processed, it is also indexed into Elasticsearch so that it can be searched efficiently without querying the relational database. Alert information can then be retrieved through alert management APIs and alert statistics endpoints.
 
 Alert notifications are published through Redis so monitoring systems and future dashboard components can receive alerts in real time.
 
 Celery Beat runs scheduled background tasks independent of API. Periodic task generates alert summaries at fixed intervals for monitoring and reporting.
+Elasticsearch stores a searchable copy of event data while PostgreSQL remains the primary database. A dedicated search endpoint uses Elasticsearch for full-text event search and filtering. Kibana connects to Elasticsearch and provides dashboards for visualizing event trends, severity distribution and event sources.
 
 ## Database Design
 
@@ -71,6 +75,14 @@ A separate Redis channel is also used for alert notifications. When a Celery wor
 Redis is also used as the Celery message broker. API places background tasks onto Redis queues and Celery workers work on those tasks asynchronously.
 
 A health endpoint is added to verify Redis connectivity and ensure messaging layer is working.
+
+## Search and Visualization
+
+Elasticsearch is used as a search engine for event data. Instead of performing full-text searches directly on PostgreSQL, processed events are indexed into Elasticsearch by Celery workers after detection rules have finished executing.
+
+The application exposes a dedicated search endpoint that queries Elasticsearch and supports searching event messages along with filtering by severity.
+
+Kibana is connected to Elasticsearch to visualize indexed event data. Dashboards can be created to monitor event volume over time, severity distribution and event sources, making it easier to analyze security events.
 
 ## Security
 
@@ -119,6 +131,14 @@ Threat detection rules add an additional layer of security monitoring by automat
 
 * Separating event ingestion and detection processing makes the architecture more scalable and similiar to real world systems.
 
+* Elasticsearch was added as a dedicated search engine instead of using PostgreSQL for full-text log searching because it is optimized for indexing and searching large volumes of event data.
+
+* PostgreSQL remains the source of truth while Elasticsearch stores a searchable copy of events. This separates transactional storage from search functionality.
+
+* Events are indexed into Elasticsearch by Celery workers after detection processing so that API response times remain fast and search indexing happens asynchronously.
+
+* Kibana was chosen because it integrates directly with Elasticsearch and provides dashboards for exploring indexed security events without building a custom visualization interface.
+
 ## Future Work
 
-Future phases will focus on search, observability, and monitoring improvements such as Elasticsearch, Prometheus, and Grafana integration.
+Future phases will focus on observability and monitoring improvements by integrating Prometheus and Grafana for application metrics, monitoring and performance visualization.
