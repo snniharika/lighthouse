@@ -14,21 +14,21 @@ The platform also includes an observability layer. FastAPI exposes runtime metri
 
 ## Tech Stack
 
-FastAPI
-PostgreSQL
-SQLAlchemy
-Alembic
-Redis
-Celery
-Celery Beat
-Flower
-WebSockets
-Elasticsearch
-Kibana
-Prometheus
-Grafana
-JWT Authentication
-Docker Compose
+- FastAPI
+- PostgreSQL
+- SQLAlchemy
+- Alembic
+- Redis
+- Celery
+- Celery Beat
+- Flower
+- WebSockets
+- Elasticsearch
+- Kibana
+- Prometheus
+- Grafana
+- JWT Authentication
+- Docker Compose
 
 ## Current Flow
 
