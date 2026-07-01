@@ -7,7 +7,7 @@ from fastapi import Depends
 from fastapi import Request
 from fastapi import status
 from app.rate_limit import limiter
-
+import time
 from sqlalchemy.orm import Session
 
 from datetime import datetime
@@ -34,7 +34,7 @@ router = APIRouter(
     response_model=EventResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-@limiter.limit("30/minute")
+@limiter.limit("100000/minute")
 async def ingest_event(
     request: Request,
     event_data: EventCreate,
@@ -50,8 +50,8 @@ async def ingest_event(
         message=event_data.message,
         user_id=current_user.id,
     )
-
-    process_event.delay(event.id)
+    queued_at = time.time()
+    process_event.delay(event.id,queued_at)
     redis = get_redis()
 
 

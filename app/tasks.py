@@ -1,3 +1,6 @@
+import time
+
+
 from app.celery_app import celery_app
 from app.es_client import index_event
 from app.database import SessionLocal
@@ -24,7 +27,10 @@ import json
 )
 def process_event(
     event_id: int,
+    queued_at: float,
 ):
+    processing_start = time.perf_counter()
+
     db = SessionLocal()
 
     try:
@@ -52,11 +58,11 @@ def process_event(
         index_event(
             event_id=event.id,
             event_data={
-            "source": event.source,
-            "severity": event.severity,
-            "message": event.message,
-            "timestamp": event.timestamp.isoformat(),
-            "user_id": event.user_id,
+                "source": event.source,
+                "severity": event.severity,
+                "message": event.message,
+                "timestamp": event.timestamp.isoformat(),
+                "user_id": event.user_id,
             },
         )
 
@@ -79,6 +85,23 @@ def process_event(
                         new_alert
                     )
                 )
+
+        processing_end = time.perf_counter()
+
+        processing_latency_ms = (
+            processing_end - processing_start
+        ) * 1000
+
+        end_to_end_latency_ms = (
+            time.time() - queued_at
+        ) * 1000
+
+        print(
+    f"[BENCHMARK] "
+    f"event={event.id} "
+    f"processing={processing_latency_ms:.3f}ms "
+    f"end_to_end={end_to_end_latency_ms:.3f}ms"
+    )
 
     finally:
         db.close()
