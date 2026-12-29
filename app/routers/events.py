@@ -123,6 +123,7 @@ def search_event_logs(
     ),
 ):
     results = search_events(
+        user_id=current_user.id,
         query=q,
         severity=severity,
         limit=limit,

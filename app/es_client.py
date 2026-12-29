@@ -75,10 +75,21 @@ def index_event(
 
 
 def search_events(
+    user_id: int,
     query: str | None = None,
     severity: str | None = None,
     limit: int = 50,
 ):
+    if not isinstance(user_id, int) or isinstance(user_id, bool):
+        raise ValueError("user_id must be an integer")
+
+    filter_clauses = [
+        {
+            "term": {
+                "user_id": user_id
+            }
+        }
+    ]
 
     must_clauses = []
 
@@ -102,21 +113,11 @@ def search_events(
             }
         )
 
-    body = (
-        {
-            "query": {
-                "bool": {
-                    "must": must_clauses
-                }
-            }
-        }
-        if must_clauses
-        else {
-            "query": {
-                "match_all": {}
-            }
-        }
-    )
+    bool_query = {"filter": filter_clauses}
+    if must_clauses:
+        bool_query["must"] = must_clauses
+
+    body = {"query": {"bool": bool_query}}
 
     result = es_client.search(
         index=INDEX_NAME,
