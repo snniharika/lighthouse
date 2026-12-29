@@ -52,6 +52,10 @@ class User(Base):
         cascade="all, delete-orphan",
     )
 
+    alerts: Mapped[list["Alert"]] = relationship(
+        back_populates="user",
+    )
+
 
 class Event(Base):
     __tablename__ = "events"
@@ -150,4 +154,14 @@ class Alert(Base):
         Boolean,
         default=False,
         nullable=False,
+    )
+
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"),
+        nullable=True,
+        index=True,
+    )
+
+    user: Mapped["User | None"] = relationship(
+        back_populates="alerts",
     )

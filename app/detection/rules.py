@@ -25,10 +25,10 @@ SUCCESSFUL_LOGIN_MESSAGE = "successful_login"
 def check_brute_force(
     db: Session,
     event: Event,
-) -> None:
+) -> Alert | None:
 
     if event.message != FAILED_LOGIN_MESSAGE:
-        return
+        return None
 
     window_start = (
         datetime.now(timezone.utc)
@@ -40,6 +40,7 @@ def check_brute_force(
     failed_attempts = (
         db.query(Event)
         .filter(
+            Event.user_id == event.user_id,
             Event.source == event.source,
             Event.message == FAILED_LOGIN_MESSAGE,
             Event.timestamp >= window_start,
@@ -48,11 +49,12 @@ def check_brute_force(
     )
 
     if failed_attempts != BRUTE_FORCE_THRESHOLD:
-        return
+        return None
 
     existing_alert = (
         db.query(Alert)
         .filter(
+            Alert.user_id == event.user_id,
             Alert.alert_type == AlertType.BRUTE_FORCE,
             Alert.source_identifier == event.source,
             Alert.resolved == False,
@@ -61,10 +63,11 @@ def check_brute_force(
     )
 
     if existing_alert:
-        return
+        return None
 
-    create_alert(
+    return create_alert(
         db=db,
+        user_id=event.user_id,
         alert_type=AlertType.BRUTE_FORCE,
         severity=AlertSeverity.HIGH,
         source_identifier=event.source,
@@ -79,10 +82,10 @@ def check_brute_force(
 def check_suspicious_auth(
     db: Session,
     event: Event,
-) -> None:
+) -> Alert | None:
 
     if event.message != SUCCESSFUL_LOGIN_MESSAGE:
-        return
+        return None
 
     window_start = (
         datetime.now(timezone.utc)
@@ -92,6 +95,7 @@ def check_suspicious_auth(
     failed_attempts = (
         db.query(Event)
         .filter(
+            Event.user_id == event.user_id,
             Event.source == event.source,
             Event.message == FAILED_LOGIN_MESSAGE,
             Event.timestamp >= window_start,
@@ -100,12 +104,13 @@ def check_suspicious_auth(
     )
 
     if failed_attempts < SUSPICIOUS_AUTH_THRESHOLD:
-        return
+        return None
 
 
     existing_alert = (
         db.query(Alert)
         .filter(
+            Alert.user_id == event.user_id,
             Alert.alert_type == AlertType.SUSPICIOUS_AUTH,
             Alert.source_identifier == event.source,
             Alert.resolved == False,
@@ -114,10 +119,11 @@ def check_suspicious_auth(
     )
 
     if existing_alert:
-        return
+        return None
 
-    create_alert(
+    return create_alert(
         db=db,
+        user_id=event.user_id,
         alert_type=AlertType.SUSPICIOUS_AUTH,
         severity=AlertSeverity.CRITICAL,
         source_identifier=event.source,
@@ -132,7 +138,7 @@ def check_suspicious_auth(
 def check_api_abuse(
     db: Session,
     event: Event,
-) -> None:
+) -> Alert | None:
 
     window_start = (
         datetime.now(timezone.utc)
@@ -144,6 +150,7 @@ def check_api_abuse(
     request_count = (
         db.query(Event)
         .filter(
+            Event.user_id == event.user_id,
             Event.source == event.source,
             Event.timestamp >= window_start,
         )
@@ -151,12 +158,13 @@ def check_api_abuse(
     )
 
     if request_count != API_ABUSE_THRESHOLD:
-        return
+        return None
 
 
     existing_alert = (
         db.query(Alert)
         .filter(
+            Alert.user_id == event.user_id,
             Alert.alert_type == AlertType.API_ABUSE,
             Alert.source_identifier == event.source,
             Alert.resolved == False,
@@ -165,10 +173,11 @@ def check_api_abuse(
     )
 
     if existing_alert:
-        return
+        return None
 
-    create_alert(
+    return create_alert(
         db=db,
+        user_id=event.user_id,
         alert_type=AlertType.API_ABUSE,
         severity=AlertSeverity.HIGH,
         source_identifier=event.source,
@@ -183,19 +192,19 @@ def check_api_abuse(
 def run_all_rules(
     db: Session,
     event: Event,
-) -> None:
+) -> list[Alert]:
+    created_alerts: list[Alert] = []
 
-    check_brute_force(
-        db=db,
-        event=event,
-    )
+    for rule in (
+        check_brute_force,
+        check_suspicious_auth,
+        check_api_abuse,
+    ):
+        alert = rule(
+            db=db,
+            event=event,
+        )
+        if alert is not None:
+            created_alerts.append(alert)
 
-    check_suspicious_auth(
-        db=db,
-        event=event,
-    )
-
-    check_api_abuse(
-        db=db,
-        event=event,
-    )
+    return created_alerts

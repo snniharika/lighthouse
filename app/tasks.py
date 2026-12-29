@@ -45,12 +45,7 @@ def process_event(
         if not event:
             return
 
-        alert_count_before = (
-            db.query(Alert)
-            .count()
-        )
-
-        run_all_rules(
+        created_alerts = run_all_rules(
             db=db,
             event=event,
         )
@@ -66,25 +61,12 @@ def process_event(
             },
         )
 
-        alert_count_after = (
-            db.query(Alert)
-            .count()
-        )
-
-        if alert_count_after > alert_count_before:
-
-            new_alert = (
-                db.query(Alert)
-                .order_by(Alert.id.desc())
-                .first()
-            )
-
-            if new_alert:
-                asyncio.run(
-                    publish_alert(
-                        new_alert
-                    )
+        for new_alert in created_alerts:
+            asyncio.run(
+                publish_alert(
+                    new_alert
                 )
+            )
 
         processing_end = time.perf_counter()
 

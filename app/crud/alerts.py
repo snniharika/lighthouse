@@ -11,14 +11,23 @@ import json
 
 from sqlalchemy import func
 
+def _validate_user_id(user_id: int) -> None:
+    if not isinstance(user_id, int) or isinstance(user_id, bool):
+        raise ValueError("user_id must be an integer")
+
+
 def create_alert(
     db: Session,
+    user_id: int,
     alert_type: AlertType,
     severity: AlertSeverity,
     source_identifier: str | None,
     description: str,
 ) -> Alert:
+    _validate_user_id(user_id)
+
     alert = Alert(
+        user_id=user_id,
         alert_type=alert_type,
         severity=severity,
         source_identifier=source_identifier,
@@ -34,9 +43,13 @@ def create_alert(
 
 def get_alerts(
     db: Session,
+    user_id: int,
 ):
+    _validate_user_id(user_id)
+
     return (
         db.query(Alert)
+        .filter(Alert.user_id == user_id)
         .order_by(Alert.created_at.desc())
         .all()
     )
@@ -45,10 +58,16 @@ def get_alerts(
 def get_alert_by_id(
     db: Session,
     alert_id: int,
+    user_id: int,
 ):
+    _validate_user_id(user_id)
+
     return (
         db.query(Alert)
-        .filter(Alert.id == alert_id)
+        .filter(
+            Alert.id == alert_id,
+            Alert.user_id == user_id,
+        )
         .first()
     )
 
@@ -56,7 +75,13 @@ def get_alert_by_id(
 def resolve_alert(
     db: Session,
     alert: Alert,
+    user_id: int,
 ):
+    _validate_user_id(user_id)
+
+    if alert.user_id is None or alert.user_id != user_id:
+        raise ValueError("Alert does not belong to the specified user")
+
     alert.resolved = True
 
     db.commit()
@@ -67,23 +92,28 @@ def resolve_alert(
 
 def get_alert_stats(
     db: Session,
+    user_id: int,
 ):
-    total_alerts = db.query(Alert).count()
+    _validate_user_id(user_id)
+
+    base_query = db.query(Alert).filter(Alert.user_id == user_id)
+
+    total_alerts = base_query.count()
 
     resolved_alerts = (
-        db.query(Alert)
+        base_query
         .filter(Alert.resolved == True)
         .count()
     )
 
     unresolved_alerts = (
-        db.query(Alert)
+        base_query
         .filter(Alert.resolved == False)
         .count()
     )
 
     high_severity_alerts = (
-        db.query(Alert)
+        base_query
         .filter(
             Alert.severity == AlertSeverity.HIGH
         )
@@ -91,7 +121,7 @@ def get_alert_stats(
     )
 
     critical_severity_alerts = (
-        db.query(Alert)
+        base_query
         .filter(
             Alert.severity == AlertSeverity.CRITICAL
         )
