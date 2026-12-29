@@ -11,7 +11,7 @@ load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 
-if DATABASE_URL is None:
+if not DATABASE_URL or not DATABASE_URL.strip():
     raise ValueError("DATABASE_URL is not set")
 
 

@@ -4,6 +4,15 @@ __pycache__/
 *.pyd
 
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+.secrets
+secrets/
 
 venv/
 .venv/

@@ -1,15 +1,77 @@
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import os
 
+from dotenv import load_dotenv
 from jose import JWTError
 from jose import jwt
 from passlib.context import CryptContext
 # has methods like hash and verify for passwords
 
-SECRET_KEY = "CHANGE_THIS_LATER"
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 30
+load_dotenv()
+
+MIN_SECRET_KEY_BYTES = 32
+_WEAK_SECRET_MARKERS = (
+    "change_this",
+    "changeme",
+    "your-secret-key",
+    "replace-me",
+    "placeholder",
+)
+
+
+def _load_secret_key() -> str:
+    secret_key = os.getenv("JWT_SECRET_KEY")
+
+    if not secret_key or not secret_key.strip():
+        raise ValueError("JWT_SECRET_KEY is not set")
+
+    if len(secret_key.encode("utf-8")) < MIN_SECRET_KEY_BYTES:
+        raise ValueError(
+            f"JWT_SECRET_KEY must be at least {MIN_SECRET_KEY_BYTES} bytes long"
+        )
+
+    lowered = secret_key.lower()
+    if any(marker in lowered for marker in _WEAK_SECRET_MARKERS):
+        raise ValueError("JWT_SECRET_KEY appears to be a placeholder value")
+
+    if len(set(secret_key)) < 8:
+        raise ValueError("JWT_SECRET_KEY does not have sufficient entropy")
+
+    return secret_key
+
+
+def _load_algorithm() -> str:
+    algorithm = os.getenv("JWT_ALGORITHM", "HS256").strip()
+
+    if not algorithm or algorithm.lower() == "none":
+        raise ValueError("JWT_ALGORITHM must be a valid signing algorithm")
+
+    return algorithm
+
+
+def _load_access_token_expire_minutes() -> int:
+    raw_value = os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
+
+    try:
+        minutes = int(raw_value)
+    except ValueError as exc:
+        raise ValueError(
+            "ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer"
+        ) from exc
+
+    if minutes <= 0:
+        raise ValueError(
+            "ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer"
+        )
+
+    return minutes
+
+
+SECRET_KEY = _load_secret_key()
+ALGORITHM = _load_algorithm()
+ACCESS_TOKEN_EXPIRE_MINUTES = _load_access_token_expire_minutes()
 
 
 pwd_context = CryptContext(
