@@ -12,6 +12,8 @@ from passlib.context import CryptContext
 load_dotenv()
 
 MIN_SECRET_KEY_BYTES = 32
+ALLOWED_JWT_ALGORITHMS = frozenset({"HS256", "HS384", "HS512"})
+MAX_ACCESS_TOKEN_EXPIRE_MINUTES = 1440
 _WEAK_SECRET_MARKERS = (
     "change_this",
     "changeme",
@@ -27,6 +29,11 @@ def _load_secret_key() -> str:
     if not secret_key or not secret_key.strip():
         raise ValueError("JWT_SECRET_KEY is not set")
 
+    if secret_key != secret_key.strip():
+        raise ValueError(
+            "JWT_SECRET_KEY must not contain leading or trailing whitespace"
+        )
+
     if len(secret_key.encode("utf-8")) < MIN_SECRET_KEY_BYTES:
         raise ValueError(
             f"JWT_SECRET_KEY must be at least {MIN_SECRET_KEY_BYTES} bytes long"
@@ -36,6 +43,7 @@ def _load_secret_key() -> str:
     if any(marker in lowered for marker in _WEAK_SECRET_MARKERS):
         raise ValueError("JWT_SECRET_KEY appears to be a placeholder value")
 
+    # Basic sanity check against repeated characters; not proof of randomness.
     if len(set(secret_key)) < 8:
         raise ValueError("JWT_SECRET_KEY does not have sufficient entropy")
 
@@ -45,25 +53,29 @@ def _load_secret_key() -> str:
 def _load_algorithm() -> str:
     algorithm = os.getenv("JWT_ALGORITHM", "HS256").strip()
 
-    if not algorithm or algorithm.lower() == "none":
-        raise ValueError("JWT_ALGORITHM must be a valid signing algorithm")
+    if not algorithm or algorithm not in ALLOWED_JWT_ALGORITHMS:
+        allowed = ", ".join(sorted(ALLOWED_JWT_ALGORITHMS))
+        raise ValueError(
+            f"JWT_ALGORITHM must be one of: {allowed}"
+        )
 
     return algorithm
 
 
 def _load_access_token_expire_minutes() -> int:
-    raw_value = os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
+    raw_value = os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30").strip()
 
-    try:
-        minutes = int(raw_value)
-    except ValueError as exc:
+    if not raw_value.isascii() or not raw_value.isdigit():
         raise ValueError(
             "ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer"
-        ) from exc
+        )
 
-    if minutes <= 0:
+    minutes = int(raw_value)
+
+    if minutes <= 0 or minutes > MAX_ACCESS_TOKEN_EXPIRE_MINUTES:
         raise ValueError(
-            "ACCESS_TOKEN_EXPIRE_MINUTES must be a positive integer"
+            "ACCESS_TOKEN_EXPIRE_MINUTES must be an integer between 1 and "
+            f"{MAX_ACCESS_TOKEN_EXPIRE_MINUTES}"
         )
 
     return minutes

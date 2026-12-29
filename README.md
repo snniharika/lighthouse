@@ -90,22 +90,40 @@ cd lighthouse
 
 ### 2. Configure environment variables
 
-Create a `.env` file in the project root with the following variables:
+Copy the example environment file to create your local `.env` file:
+
+```bash
+cp .env.example .env
+```
+
+Never commit `.env` to Git (it is already listed in `.gitignore`). Update the placeholder values in `.env`:
+
+- Set `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB`, and keep `DATABASE_URL` consistent with them. Use `db` as the hostname and port `5432` for Docker Compose container-to-container communication.
+- Generate a strong `JWT_SECRET_KEY` (at least 32 bytes, with no leading or trailing whitespace):
+
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Example `.env` structure (see [`.env.example`](./.env.example)):
 
 ```env
-POSTGRES_USER=your_postgres_user
-POSTGRES_PASSWORD=your_postgres_password
+POSTGRES_USER=lighthouse_example_user
+POSTGRES_PASSWORD=replace-with-strong-postgres-password
 POSTGRES_DB=lighthouse
-DATABASE_URL=postgresql://your_postgres_user:your_postgres_password@postgres:5432/lighthouse
+DATABASE_URL=postgresql://lighthouse_example_user:replace-with-strong-postgres-password@db:5432/lighthouse
 
 REDIS_URL=redis://redis:6379/0
 ELASTICSEARCH_URL=http://elasticsearch:9200
 
-JWT_SECRET_KEY=your-secret-key
+JWT_SECRET_KEY=replace-me-generate-with-secrets-module
 JWT_ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=30
-REFRESH_TOKEN_EXPIRE_DAYS=7
 ```
+
+- `JWT_ALGORITHM` must be one of `HS256`, `HS384`, or `HS512`.
+- `ACCESS_TOKEN_EXPIRE_MINUTES` must be an integer between `1` and `1440`.
+- The placeholder `JWT_SECRET_KEY` value above is intentionally rejected at startup.
 
 ### 3. Start the stack
 

@@ -1,13 +1,22 @@
 # Environment files and local secrets
 .env
+**/.env
 .env.*
+**/.env.*
 *.pem
+**/*.pem
 *.key
+**/*.key
 *.p12
+**/*.p12
 *.pfx
+**/*.pfx
 *.jks
+**/*.jks
 .secrets
+**/.secrets
 secrets/
+**/secrets/
 
 # Git metadata
 .git
