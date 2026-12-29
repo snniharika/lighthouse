@@ -45,4 +45,8 @@ celery_app.conf.beat_schedule = {
         "task": "app.tasks.recover_pipeline_state",
         "schedule": 30.0,
     },
+    "reconcile-stranded-process-events-every-60-seconds": {
+        "task": "app.tasks.reconcile_stranded_process_events",
+        "schedule": 60.0,
+    },
 }

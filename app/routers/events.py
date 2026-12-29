@@ -6,6 +6,7 @@ from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import Request
 from fastapi import status
+from app.rate_limit import EVENT_INGEST_RATE_LIMIT_PER_MINUTE
 from app.rate_limit import limiter
 from sqlalchemy.orm import Session
 
@@ -29,7 +30,7 @@ router = APIRouter(
     response_model=EventResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-@limiter.limit("100000/minute")
+@limiter.limit(f"{EVENT_INGEST_RATE_LIMIT_PER_MINUTE}/minute")
 async def ingest_event(
     request: Request,
     event_data: EventCreate,
@@ -121,18 +122,13 @@ def get_event(
     event = get_event_by_id(
         db,
         event_id,
+        user_id=current_user.id,
     )
 
     if not event:
         raise HTTPException(
             status_code=404,
             detail="Event not found",
-        )
-
-    if event.user_id != current_user.id:
-        raise HTTPException(
-            status_code=403,   #Logged in but forbidden (ex: when tok valid but trying to access other's events)
-            detail="Access denied",
         )
 
     return event

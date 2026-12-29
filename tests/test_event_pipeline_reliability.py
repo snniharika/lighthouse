@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
+from prometheus_client import generate_latest
 
 TEST_DATABASE_URL = "postgresql://testuser:testpass@db:5432/testdb"
 TEST_REDIS_URL = "redis://redis:6379/0"
@@ -135,7 +136,22 @@ class TestEventPipelineReliability(unittest.TestCase):
             self.models.OutboxMessage.kind == kind,
         ).one()
         row.status = "DISPATCHED"
+        row.dispatched_at = datetime.now(timezone.utc)
         self.db.commit()
+
+    def _mark_process_event_dispatched(self, event, age_seconds):
+        message = (
+            self.db.query(self.models.OutboxMessage)
+            .filter_by(event_id=event.id, kind="PROCESS_EVENT")
+            .one()
+        )
+        message.status = "DISPATCHED"
+        message.attempt_count = 1
+        message.dispatched_at = datetime.now(timezone.utc) - timedelta(
+            seconds=age_seconds
+        )
+        self.db.commit()
+        return message
 
     def test_event_and_dispatch_outbox_are_created_in_one_commit(self):
         event = self._create_event()
@@ -440,6 +456,253 @@ class TestEventPipelineReliability(unittest.TestCase):
         self.assertTrue(
             self.tasks._is_after(message.available_at, datetime.now(timezone.utc))
         )
+
+    def test_reconciliation_does_not_recover_recently_dispatched_process_task(self):
+        event = self._create_event("recent-dispatch")
+        message = self._mark_process_event_dispatched(event, age_seconds=30)
+
+        with patch.object(self.tasks, "SessionLocal", self.Session):
+            result = self.tasks.reconcile_stranded_process_events()
+
+        self.db.refresh(event)
+        self.db.refresh(message)
+        self.assertEqual(result, {"examined": 0, "recovered": 0, "dead_lettered": 0})
+        self.assertEqual(event.processing_status, "PENDING")
+        self.assertEqual(message.status, "DISPATCHED")
+
+    def test_reconciliation_rearms_old_process_task_without_new_outbox_row(self):
+        event = self._create_event("lost-task")
+        message = self._mark_process_event_dispatched(event, age_seconds=601)
+        original_count = (
+            self.db.query(self.models.OutboxMessage)
+            .filter_by(event_id=event.id)
+            .count()
+        )
+
+        with patch.object(self.tasks, "SessionLocal", self.Session):
+            result = self.tasks.reconcile_stranded_process_events()
+
+        self.db.refresh(event)
+        self.db.refresh(message)
+        self.assertEqual(result, {"examined": 1, "recovered": 1, "dead_lettered": 0})
+        self.assertEqual(event.processing_status, "PENDING")
+        self.assertEqual(message.status, "PENDING")
+        self.assertIsNone(message.dispatched_at)
+        self.assertEqual(message.attempt_count, 1)
+        self.assertEqual(
+            self.db.query(self.models.OutboxMessage)
+            .filter_by(event_id=event.id)
+            .count(),
+            original_count,
+        )
+
+    def test_reconciliation_never_recovers_processed_or_processing_events(self):
+        processed = self._create_event("processed")
+        processing = self._create_event("processing")
+        processed.processing_status = "PROCESSED"
+        processing.processing_status = "PROCESSING"
+        processing.processing_token = "active-token"
+        processing.processing_lease_until = datetime.now(timezone.utc) + timedelta(
+            minutes=5
+        )
+        self.db.commit()
+        processed_message = self._mark_process_event_dispatched(
+            processed,
+            age_seconds=601,
+        )
+        processing_message = self._mark_process_event_dispatched(
+            processing,
+            age_seconds=601,
+        )
+
+        with patch.object(self.tasks, "SessionLocal", self.Session):
+            result = self.tasks.reconcile_stranded_process_events()
+
+        self.db.refresh(processed_message)
+        self.db.refresh(processing_message)
+        self.assertEqual(result["recovered"], 0)
+        self.assertEqual(processed_message.status, "DISPATCHED")
+        self.assertEqual(processing_message.status, "DISPATCHED")
+
+    def test_reconciliation_ignores_pending_events_without_old_dispatched_message(self):
+        recent = self._create_event("recent")
+        initial = self._create_event("never-dispatched")
+        self._mark_process_event_dispatched(recent, age_seconds=599)
+
+        with patch.object(self.tasks, "SessionLocal", self.Session):
+            result = self.tasks.reconcile_stranded_process_events()
+
+        self.assertEqual(result["examined"], 0)
+        self.assertEqual(result["recovered"], 0)
+        process_rows = (
+            self.db.query(self.models.OutboxMessage)
+            .filter(
+                self.models.OutboxMessage.event_id == initial.id,
+                self.models.OutboxMessage.kind == "PROCESS_EVENT",
+            )
+            .all()
+        )
+        self.assertEqual(len(process_rows), 1)
+        self.assertEqual(process_rows[0].status, "PENDING")
+
+    def test_reconciliation_is_idempotent_and_preserves_processing_attempts(self):
+        event = self._create_event("idempotent")
+        self._mark_kind_complete(event.id, "PUBLISH_EVENT")
+        event.processing_attempts = 0
+        event.processing_attempts_total = 4
+        message = self._mark_process_event_dispatched(event, age_seconds=601)
+
+        with patch.object(self.tasks, "SessionLocal", self.Session):
+            first = self.tasks.reconcile_stranded_process_events()
+            second = self.tasks.reconcile_stranded_process_events()
+
+        self.db.refresh(event)
+        self.db.refresh(message)
+        self.assertEqual(first["recovered"], 1)
+        self.assertEqual(second["recovered"], 0)
+        self.assertEqual(event.processing_attempts, 0)
+        self.assertEqual(event.processing_attempts_total, 4)
+        self.assertEqual(message.attempt_count, 1)
+        self.assertEqual(
+            self.db.query(self.models.OutboxMessage)
+            .filter_by(event_id=event.id, kind="PROCESS_EVENT")
+            .count(),
+            1,
+        )
+
+    def test_reconciled_task_returns_through_existing_idempotent_pipeline(self):
+        event = self._create_event("reconciled-processing")
+        self._mark_kind_complete(event.id, "PUBLISH_EVENT")
+        self._mark_process_event_dispatched(event, age_seconds=601)
+
+        with patch.object(self.tasks, "SessionLocal", self.Session):
+            recovered = self.tasks.reconcile_stranded_process_events()
+            with patch.object(self.tasks.process_event, "apply_async") as publish:
+                self.assertEqual(self.tasks.dispatch_outbox(), 1)
+
+        publish.assert_called_once_with(args=[event.id], retry=False)
+        with patch.object(
+            self.tasks,
+            "SessionLocal",
+            self.Session,
+        ), patch.object(self.tasks, "run_all_rules", return_value=[]) as run_rules:
+            self.assertTrue(self.tasks.process_event(event.id))
+            self.assertFalse(self.tasks.process_event(event.id))
+
+        self.db.refresh(event)
+        self.assertEqual(recovered["recovered"], 1)
+        self.assertEqual(event.processing_status, "PROCESSED")
+        self.assertEqual(event.processing_attempts, 1)
+        run_rules.assert_called_once()
+
+    def test_reconciliation_task_is_registered_and_scheduled(self):
+        self.assertEqual(
+            self.reliability.PROCESS_EVENT_RECONCILIATION_GRACE_SECONDS,
+            600,
+        )
+        self.assertEqual(
+            self.tasks.reconcile_stranded_process_events.name,
+            "app.tasks.reconcile_stranded_process_events",
+        )
+        schedule = self.tasks.celery_app.conf.beat_schedule
+        self.assertEqual(
+            schedule["reconcile-stranded-process-events-every-60-seconds"],
+            {
+                "task": "app.tasks.reconcile_stranded_process_events",
+                "schedule": 60.0,
+            },
+        )
+        self.assertIn("dispatch-outbox-every-second", schedule)
+        self.assertIn("recover-event-pipeline-every-30-seconds", schedule)
+
+    def test_reconciliation_dead_letters_after_dispatch_attempt_limit(self):
+        event = self._create_event("dispatch-attempt-limit")
+        message = self._mark_process_event_dispatched(event, age_seconds=601)
+        message.attempt_count = self.tasks.OUTBOX_MAX_ATTEMPTS
+        self.db.commit()
+
+        with patch.object(self.tasks, "SessionLocal", self.Session):
+            result = self.tasks.reconcile_stranded_process_events()
+
+        self.db.refresh(event)
+        self.db.refresh(message)
+        self.assertEqual(result["recovered"], 0)
+        self.assertEqual(result["dead_lettered"], 1)
+        self.assertEqual(event.processing_status, "DEAD_LETTER")
+        self.assertEqual(message.status, "DEAD_LETTER")
+
+    def test_reconciliation_rolls_back_an_interrupted_transaction(self):
+        event = self._create_event("rollback")
+        message = self._mark_process_event_dispatched(event, age_seconds=601)
+        examined_before = (
+            self.tasks.PROCESS_EVENT_RECONCILIATION_EVENTS_EXAMINED._value.get()
+        )
+        failures_before = (
+            self.tasks.PROCESS_EVENT_RECONCILIATION_FAILURES._value.get()
+        )
+        recovered_before = (
+            self.tasks.PROCESS_EVENT_RECONCILIATION_EVENTS_RECOVERED._value.get()
+        )
+
+        def fail_before_commit(_session):
+            raise RuntimeError("forced reconciliation commit failure")
+
+        sqlalchemy_event.listen(self.Session, "before_commit", fail_before_commit)
+        try:
+            with patch.object(self.tasks, "SessionLocal", self.Session):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "forced reconciliation commit failure",
+                ):
+                    self.tasks.reconcile_stranded_process_events()
+        finally:
+            sqlalchemy_event.remove(self.Session, "before_commit", fail_before_commit)
+
+        self.db.expire_all()
+        self.assertEqual(
+            self.db.query(self.models.Event)
+            .filter_by(id=event.id)
+            .one()
+            .processing_status,
+            "PENDING",
+        )
+        self.assertEqual(
+            self.db.query(self.models.OutboxMessage)
+            .filter_by(id=message.id)
+            .one()
+            .status,
+            "DISPATCHED",
+        )
+        self.assertEqual(
+            self.tasks.PROCESS_EVENT_RECONCILIATION_EVENTS_EXAMINED._value.get(),
+            examined_before + 1,
+        )
+        self.assertEqual(
+            self.tasks.PROCESS_EVENT_RECONCILIATION_FAILURES._value.get(),
+            failures_before + 1,
+        )
+        self.assertEqual(
+            self.tasks.PROCESS_EVENT_RECONCILIATION_EVENTS_RECOVERED._value.get(),
+            recovered_before,
+        )
+
+    def test_reconciliation_metrics_are_exposed_without_labels(self):
+        exposition = generate_latest().decode("utf-8")
+        for metric_name in (
+            "lighthouse_process_event_reconciliation_events_examined_total",
+            "lighthouse_process_event_reconciliation_events_recovered_total",
+            "lighthouse_process_event_reconciliation_failures_total",
+        ):
+            with self.subTest(metric=metric_name):
+                self.assertIn(metric_name, exposition)
+
+        for metric in (
+            self.tasks.PROCESS_EVENT_RECONCILIATION_EVENTS_EXAMINED,
+            self.tasks.PROCESS_EVENT_RECONCILIATION_EVENTS_RECOVERED,
+            self.tasks.PROCESS_EVENT_RECONCILIATION_FAILURES,
+        ):
+            with self.subTest(metric=metric._name):
+                self.assertEqual(metric._labelnames, ())
 
     def test_outbox_effects_index_event_and_publish_to_owner_channels(self):
         event = self._create_event()

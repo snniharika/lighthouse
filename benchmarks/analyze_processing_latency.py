@@ -1,35 +1,70 @@
+import argparse
+import math
 import re
 import statistics
 from pathlib import Path
 
-log_file = Path("benchmarks/processing_latency.log")
 
-text = log_file.read_text()
+PROCESSING_PATTERNS = (
+    re.compile(r"processing=([\d.]+)ms"),
+    re.compile(r"processing_ms=([\d.]+)"),
+)
 
-matches = re.findall(r"processing=([\d.]+)ms", text)
 
-latencies = [float(x) for x in matches]
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description=(
+            "Summarize processing durations from archived worker logs. "
+            "Accepts processing=12.3ms and current processing_ms=12.3 fields."
+        )
+    )
+    parser.add_argument(
+        "log_file",
+        type=Path,
+        help="Path to a worker log file; durations are interpreted as milliseconds.",
+    )
+    return parser.parse_args()
 
-if not latencies:
-    print("No latency values found.")
-    exit()
 
-latencies.sort()
+def main():
+    args = parse_args()
+    if not args.log_file.is_file():
+        raise SystemExit(
+            "Input log file does not exist or is not a file: "
+            f"{args.log_file}"
+        )
 
-count = len(latencies)
-average = statistics.mean(latencies)
-median = statistics.median(latencies)
-minimum = min(latencies)
-maximum = max(latencies)
+    try:
+        text = args.log_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SystemExit(f"Could not read input log file: {exc}") from exc
 
-index_95 = int(count * 0.95)
-p95 = latencies[index_95]
+    matches = [
+        match
+        for pattern in PROCESSING_PATTERNS
+        for match in pattern.findall(text)
+    ]
+    latencies = []
+    for value in matches:
+        latency = float(value)
+        if math.isfinite(latency) and latency >= 0:
+            latencies.append(latency)
+    if not latencies:
+        raise SystemExit(
+            "No processing duration fields found. Expected "
+            "'processing=12.3ms' or 'processing_ms=12.3'."
+        )
 
-print("=" * 50)
-print(f"Samples : {count}")
-print(f"Average : {average:.2f} ms")
-print(f"Median  : {median:.2f} ms")
-print(f"Min     : {minimum:.2f} ms")
-print(f"Max     : {maximum:.2f} ms")
-print(f"P95     : {p95:.2f} ms")
-print("=" * 50)
+    latencies.sort()
+    count = len(latencies)
+    p95 = latencies[math.ceil(0.95 * count) - 1]
+    print(f"Samples: {count}")
+    print(f"Average: {statistics.mean(latencies):.2f} ms")
+    print(f"Median: {statistics.median(latencies):.2f} ms")
+    print(f"Min: {latencies[0]:.2f} ms")
+    print(f"Max: {latencies[-1]:.2f} ms")
+    print(f"P95: {p95:.2f} ms")
+
+
+if __name__ == "__main__":
+    main()

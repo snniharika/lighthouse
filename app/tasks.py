@@ -9,6 +9,9 @@ import logging
 import time
 from uuid import uuid4
 
+from sqlalchemy import exists
+from sqlalchemy import or_
+
 from app.celery_app import celery_app
 from app.constants import user_alert_channel
 from app.constants import user_alert_summary_channel
@@ -29,6 +32,9 @@ from app.pipeline_metrics import OUTBOX_DISPATCH_DURATION
 from app.pipeline_metrics import OUTBOX_DISPATCH_FAILURES
 from app.pipeline_metrics import OUTBOX_DISPATCHED as OUTBOX_DISPATCHED_METRIC
 from app.pipeline_metrics import OUTBOX_DEAD_LETTERED as OUTBOX_DEAD_LETTERED_METRIC
+from app.pipeline_metrics import PROCESS_EVENT_RECONCILIATION_EVENTS_EXAMINED
+from app.pipeline_metrics import PROCESS_EVENT_RECONCILIATION_EVENTS_RECOVERED
+from app.pipeline_metrics import PROCESS_EVENT_RECONCILIATION_FAILURES
 from app.pipeline_metrics import RECOVERY_OPERATIONS
 from app.pipeline_metrics import REDIS_PUBLICATION_FAILURES
 from app.pipeline_metrics import RETRY_ATTEMPTS
@@ -55,6 +61,7 @@ from app.reliability import OUTBOX_PENDING
 from app.reliability import OUTBOX_PROCESSING
 from app.reliability import OUTBOX_RETRY_BASE_SECONDS
 from app.reliability import OUTBOX_RETRY_MAX_SECONDS
+from app.reliability import PROCESS_EVENT_RECONCILIATION_GRACE_SECONDS
 from app.reliability import PROCESS_EVENT
 from app.reliability import PUBLISH_ALERT
 from app.reliability import PUBLISH_EVENT
@@ -768,6 +775,104 @@ def recover_pipeline_state() -> dict[str, int]:
     return {
         "outbox": _recover_stale_outbox(now),
         "events": _recover_stale_events(now),
+    }
+
+
+@celery_app.task(name="app.tasks.reconcile_stranded_process_events")
+def reconcile_stranded_process_events() -> dict[str, int]:
+    db = SessionLocal()
+    examined = 0
+    recovered = 0
+    dead_lettered = 0
+    now = datetime.now(timezone.utc)
+    grace_cutoff = now - timedelta(
+        seconds=PROCESS_EVENT_RECONCILIATION_GRACE_SECONDS
+    )
+    qualifying_dispatched_message = exists().where(
+        OutboxMessage.event_id == Event.id,
+        OutboxMessage.kind == PROCESS_EVENT,
+        OutboxMessage.status == OUTBOX_DISPATCHED,
+        OutboxMessage.dispatched_at <= grace_cutoff,
+    )
+
+    try:
+        events = (
+            db.query(Event)
+            .filter(
+                Event.processing_status == EVENT_PENDING,
+                Event.processing_token.is_(None),
+                Event.processing_started_at.is_(None),
+                Event.processing_lease_until.is_(None),
+                or_(
+                    Event.next_retry_at.is_(None),
+                    Event.next_retry_at <= now,
+                ),
+                qualifying_dispatched_message,
+            )
+            .order_by(Event.id)
+            .with_for_update(skip_locked=True)
+            .limit(RECOVERY_BATCH_SIZE)
+            .all()
+        )
+        examined = len(events)
+
+        for event in events:
+            message = (
+                db.query(OutboxMessage)
+                .filter(
+                    OutboxMessage.event_id == event.id,
+                    OutboxMessage.kind == PROCESS_EVENT,
+                    OutboxMessage.status == OUTBOX_DISPATCHED,
+                    OutboxMessage.dispatched_at <= grace_cutoff,
+                )
+                .order_by(OutboxMessage.dispatched_at.desc())
+                .with_for_update()
+                .first()
+            )
+            if message is None:
+                continue
+
+            message.lease_until = None
+            message.claim_token = None
+            message.last_error = (
+                "PROCESS_EVENT task was not claimed before reconciliation"
+            )
+            if message.attempt_count >= OUTBOX_MAX_ATTEMPTS:
+                message.status = OUTBOX_DEAD_LETTER
+                event.processing_status = EVENT_DEAD_LETTER
+                event.next_retry_at = None
+                event.last_processing_error = message.last_error
+                dead_lettered += 1
+                continue
+
+            message.status = OUTBOX_PENDING
+            message.available_at = now
+            message.dispatched_at = None
+            recovered += 1
+
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        PROCESS_EVENT_RECONCILIATION_FAILURES.inc()
+        logger.error(
+            "PROCESS_EVENT reconciliation failed error=%s",
+            safe_error_message(exc),
+        )
+        raise
+    finally:
+        db.close()
+        PROCESS_EVENT_RECONCILIATION_EVENTS_EXAMINED.inc(examined)
+
+    PROCESS_EVENT_RECONCILIATION_EVENTS_RECOVERED.inc(recovered)
+    if recovered:
+        RETRY_ATTEMPTS.labels(pipeline="outbox").inc(recovered)
+    if dead_lettered:
+        OUTBOX_DEAD_LETTERED_METRIC.inc(dead_lettered)
+        EVENTS_DEAD_LETTERED.inc(dead_lettered)
+    return {
+        "examined": examined,
+        "recovered": recovered,
+        "dead_lettered": dead_lettered,
     }
 
 

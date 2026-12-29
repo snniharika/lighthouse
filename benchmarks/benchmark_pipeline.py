@@ -11,10 +11,35 @@ import httpx
 BASE_URL = os.getenv("LIGHTHOUSE_BENCHMARK_URL", "http://localhost:8000")
 USERNAME = os.getenv("LIGHTHOUSE_BENCHMARK_USERNAME")
 PASSWORD = os.getenv("LIGHTHOUSE_BENCHMARK_PASSWORD")
-ITERATIONS = int(os.getenv("LIGHTHOUSE_BENCHMARK_EVENTS", "100"))
-CONCURRENCY = int(os.getenv("LIGHTHOUSE_BENCHMARK_CONCURRENCY", "5"))
-COMPLETION_TIMEOUT = float(
-    os.getenv("LIGHTHOUSE_BENCHMARK_COMPLETION_TIMEOUT", "60")
+
+
+def positive_int_env(name: str, default: int) -> int:
+    value = os.getenv(name, str(default))
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise SystemExit(f"{name} must be a positive integer.") from exc
+    if parsed < 1:
+        raise SystemExit(f"{name} must be a positive integer.")
+    return parsed
+
+
+def positive_float_env(name: str, default: float) -> float:
+    value = os.getenv(name, str(default))
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise SystemExit(f"{name} must be a positive number.") from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise SystemExit(f"{name} must be a positive number.")
+    return parsed
+
+
+ITERATIONS = positive_int_env("LIGHTHOUSE_BENCHMARK_EVENTS", 100)
+CONCURRENCY = positive_int_env("LIGHTHOUSE_BENCHMARK_CONCURRENCY", 5)
+COMPLETION_TIMEOUT = positive_float_env(
+    "LIGHTHOUSE_BENCHMARK_COMPLETION_TIMEOUT",
+    60,
 )
 
 
@@ -304,9 +329,6 @@ def report_percentiles(label, values):
 
 
 async def main():
-    if ITERATIONS < 1 or CONCURRENCY < 1:
-        raise ValueError("Event count and concurrency must be positive")
-
     run_id = uuid.uuid4().hex[:12]
     semaphore = asyncio.Semaphore(CONCURRENCY)
     async with httpx.AsyncClient(timeout=30) as client:

@@ -10,8 +10,21 @@ import httpx
 BASE_URL = os.getenv("LIGHTHOUSE_BENCHMARK_URL", "http://localhost:8000")
 USERNAME = os.getenv("LIGHTHOUSE_BENCHMARK_USERNAME")
 PASSWORD = os.getenv("LIGHTHOUSE_BENCHMARK_PASSWORD")
-TOTAL_EVENTS = int(os.getenv("LIGHTHOUSE_BENCHMARK_EVENTS", "10000"))
-CONCURRENCY = int(os.getenv("LIGHTHOUSE_BENCHMARK_CONCURRENCY", "5"))
+
+
+def positive_int_env(name: str, default: int) -> int:
+    value = os.getenv(name, str(default))
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise SystemExit(f"{name} must be a positive integer.") from exc
+    if parsed < 1:
+        raise SystemExit(f"{name} must be a positive integer.")
+    return parsed
+
+
+TOTAL_EVENTS = positive_int_env("LIGHTHOUSE_BENCHMARK_EVENTS", 10000)
+CONCURRENCY = positive_int_env("LIGHTHOUSE_BENCHMARK_CONCURRENCY", 5)
 
 
 def percentile(values, percentile_value):

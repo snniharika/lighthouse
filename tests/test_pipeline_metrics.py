@@ -25,6 +25,9 @@ class TestPipelineMetrics(unittest.TestCase):
             pipeline_metrics.CELERY_TASK_FAILURES,
             pipeline_metrics.ELASTICSEARCH_INDEX_FAILURES,
             pipeline_metrics.REDIS_PUBLICATION_FAILURES,
+            pipeline_metrics.PROCESS_EVENT_RECONCILIATION_EVENTS_EXAMINED,
+            pipeline_metrics.PROCESS_EVENT_RECONCILIATION_EVENTS_RECOVERED,
+            pipeline_metrics.PROCESS_EVENT_RECONCILIATION_FAILURES,
         )
         for counter in counters:
             with self.subTest(metric=counter._name):

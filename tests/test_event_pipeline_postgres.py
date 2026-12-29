@@ -81,6 +81,7 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
             "OUTBOX_NETWORK_TIMEOUT_SECONDS": "30",
             "OUTBOX_BATCH_SIZE": "100",
             "RECOVERY_BATCH_SIZE": "100",
+            "PROCESS_EVENT_RECONCILIATION_GRACE_SECONDS": "600",
         }
         for name in (
             "app.constants",
@@ -179,6 +180,94 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
         ).one()
         self.assertEqual(message.status, "PROCESSING")
         self.assertEqual(message.claim_token, claimed["claim_token"])
+
+    def test_concurrent_reconciliation_runs_rearm_a_stranded_event_once(self):
+        event = self._create_event()
+        process_message = self.db.query(self.models.OutboxMessage).filter_by(
+            event_id=event.id,
+            kind="PROCESS_EVENT",
+        ).one()
+        process_message.status = "DISPATCHED"
+        process_message.attempt_count = 1
+        process_message.dispatched_at = datetime.now(timezone.utc) - timedelta(
+            seconds=601
+        )
+        self.db.commit()
+        barrier = threading.Barrier(2)
+
+        def reconcile():
+            barrier.wait(timeout=10)
+            return self.tasks.reconcile_stranded_process_events()
+
+        with patch.object(
+            self.tasks,
+            "SessionLocal",
+            self.Session,
+        ), ThreadPoolExecutor(max_workers=2) as executor:
+            first = executor.submit(reconcile)
+            second = executor.submit(reconcile)
+            results = [first.result(timeout=10), second.result(timeout=10)]
+
+        self.db.refresh(event)
+        self.db.refresh(process_message)
+        self.assertEqual(sum(result["recovered"] for result in results), 1)
+        self.assertEqual(event.processing_status, "PENDING")
+        self.assertEqual(process_message.status, "PENDING")
+        self.assertEqual(process_message.attempt_count, 1)
+        self.assertEqual(
+            self.db.query(self.models.OutboxMessage)
+            .filter_by(event_id=event.id, kind="PROCESS_EVENT")
+            .count(),
+            1,
+        )
+
+    def test_reconciliation_skips_an_event_locked_by_another_transaction(self):
+        event = self._create_event()
+        process_message = self.db.query(self.models.OutboxMessage).filter_by(
+            event_id=event.id,
+            kind="PROCESS_EVENT",
+        ).one()
+        process_message.status = "DISPATCHED"
+        process_message.attempt_count = 1
+        process_message.dispatched_at = datetime.now(timezone.utc) - timedelta(
+            seconds=601
+        )
+        self.db.commit()
+
+        locking_session = self.Session()
+        try:
+            (
+                locking_session.query(self.models.Event)
+                .filter_by(id=event.id)
+                .with_for_update()
+                .one()
+            )
+            with patch.object(
+                self.tasks,
+                "SessionLocal",
+                self.Session,
+            ):
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    result = executor.submit(
+                        self.tasks.reconcile_stranded_process_events
+                    ).result(timeout=10)
+            self.assertEqual(result["recovered"], 0)
+            locking_session.rollback()
+
+            with patch.object(
+                self.tasks,
+                "SessionLocal",
+                self.Session,
+            ):
+                recovered = self.tasks.reconcile_stranded_process_events()
+        finally:
+            locking_session.close()
+
+        self.assertEqual(recovered["recovered"], 1)
+        self.db.refresh(event)
+        self.db.refresh(process_message)
+        self.assertEqual(event.processing_status, "PENDING")
+        self.assertEqual(process_message.status, "PENDING")
 
     def test_outbox_side_effects_dispatch_concurrently_after_durable_claim(self):
         event = self._create_event()

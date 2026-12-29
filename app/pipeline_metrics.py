@@ -62,6 +62,18 @@ RECOVERY_OPERATIONS = Counter(
     "Expired event and outbox leases recovered.",
     ["resource"],
 )
+PROCESS_EVENT_RECONCILIATION_EVENTS_EXAMINED = Counter(
+    "lighthouse_process_event_reconciliation_events_examined_total",
+    "Pending events examined for lost PROCESS_EVENT task handoffs.",
+)
+PROCESS_EVENT_RECONCILIATION_EVENTS_RECOVERED = Counter(
+    "lighthouse_process_event_reconciliation_events_recovered_total",
+    "Pending events recovered by re-arming their PROCESS_EVENT outbox message.",
+)
+PROCESS_EVENT_RECONCILIATION_FAILURES = Counter(
+    "lighthouse_process_event_reconciliation_failures_total",
+    "Reconciliation runs that failed and rolled back.",
+)
 CELERY_TASK_FAILURES = Counter(
     "lighthouse_celery_task_failures_total",
     "Celery tasks that raised an uncaught exception.",

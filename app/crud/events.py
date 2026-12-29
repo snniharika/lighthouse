@@ -62,10 +62,14 @@ def get_all_events(
 def get_event_by_id(
     db: Session,
     event_id: int,
+    user_id: int,
 ):
     return (
         db.query(Event)
-        .filter(Event.id == event_id)
+        .filter(
+            Event.id == event_id,
+            Event.user_id == user_id,
+        )
         .first()
     )
 
