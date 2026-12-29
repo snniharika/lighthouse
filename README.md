@@ -42,18 +42,43 @@ Built with **FastAPI**, **PostgreSQL**, **Redis**, **Celery**, **Elasticsearch**
 ## High-Level Architecture
 
 ```
-Client → FastAPI (Auth / Ingestion / Search / Alerts)
-              │
-              ├──► PostgreSQL          (system of record)
-              ├──► Redis Pub/Sub       ──► WebSocket clients (live events/alerts)
-              ├──► Celery Queue (Redis broker)
-              │        └──► Celery Worker → Detection Engine → Alerts (PostgreSQL)
-              │                                   └──► Elasticsearch → Kibana
-              ├──► Celery Beat         (scheduled tasks, e.g. alert summaries)
-              └──► /metrics            → Prometheus → Grafana
+Client → FastAPI
+          └──► PostgreSQL transaction (event + processing outbox row)
+                         │
+                         ▼
+             Celery Beat outbox dispatcher → Redis/Celery
+                                               │
+                                               ▼
+                                  Worker claims event under a DB lease
+                                  ├──► Detection rules + alerts (transaction)
+                                  └──► Side-effect outbox records
+                                         ├──► Elasticsearch → Kibana
+                                         └──► User-scoped Redis Pub/Sub → WebSockets
 ```
 
 Full data flow, table design, and rationale behind each architectural decision are documented in [`ARCHITECTURE.md`](./ARCHITECTURE.md).
+
+The database outbox is the durable source for task dispatch and post-processing effects. Event processing and outbox claims use PostgreSQL row locks and leases; external effects are retried with bounded exponential backoff. Elasticsearch writes use the event ID as the document ID. Redis Pub/Sub delivery is at-least-once, so a dispatcher crash after publishing but before recording completion can produce a duplicate message; event and alert payload IDs are stable for consumer-side deduplication.
+
+The Stage 3 migration marks pre-existing events as processed rather than replaying them, avoiding duplicate alerts when legacy processing had already completed. Whether a legacy event's prior side effects completed cannot be reconstructed, so historical events are not automatically re-indexed or re-published.
+
+### Event pipeline retry settings
+
+These optional positive-integer environment variables can be set in the runtime environment (the application defaults are shown):
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `EVENT_MAX_ATTEMPTS` | `5` | Maximum event processing attempts |
+| `EVENT_RETRY_BASE_SECONDS` | `5` | Initial event retry delay |
+| `EVENT_RETRY_MAX_SECONDS` | `300` | Maximum event backoff delay |
+| `EVENT_PROCESSING_LEASE_SECONDS` | `300` | Event processing lease duration |
+| `OUTBOX_MAX_ATTEMPTS` | `10` | Maximum outbox delivery attempts |
+| `OUTBOX_RETRY_BASE_SECONDS` | `5` | Initial outbox retry delay |
+| `OUTBOX_RETRY_MAX_SECONDS` | `300` | Maximum outbox backoff delay |
+| `OUTBOX_LEASE_SECONDS` | `120` | Outbox claim lease duration |
+| `OUTBOX_NETWORK_TIMEOUT_SECONDS` | `30` | Maximum duration of an individual outbox network operation |
+| `OUTBOX_BATCH_SIZE` | `100` | Maximum messages claimed per dispatcher run |
+| `RECOVERY_BATCH_SIZE` | `100` | Maximum stale records recovered per run |
 
 ---
 

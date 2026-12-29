@@ -329,8 +329,7 @@ class TestWebSocketAuthAndTenantIsolation(unittest.TestCase):
 
     # --- Publishing ---
 
-    def test_ingest_event_publishes_to_owner_channel_and_closes_redis(self):
-        fake_redis = _FakeRedis()
+    def test_ingest_event_leaves_durable_dispatch_to_outbox(self):
         fake_event = types.SimpleNamespace(
             id=5,
             source="api",
@@ -353,10 +352,6 @@ class TestWebSocketAuthAndTenantIsolation(unittest.TestCase):
         )
         with patch.object(
             self.events, "create_event", return_value=fake_event
-        ), patch.object(
-            self.events, "process_event"
-        ) as mock_task, patch.object(
-            self.events, "get_redis", return_value=fake_redis
         ):
             result = asyncio.run(
                 self.events.ingest_event(
@@ -368,12 +363,6 @@ class TestWebSocketAuthAndTenantIsolation(unittest.TestCase):
             )
 
         self.assertIs(result, fake_event)
-        mock_task.delay.assert_called_once()
-        self.assertEqual(len(fake_redis.published), 1)
-        channel, raw = fake_redis.published[0]
-        self.assertEqual(channel, "events:user:1")
-        self.assertEqual(json.loads(raw)["user_id"], 1)
-        self.assertTrue(fake_redis.closed)
 
     def test_publish_alert_uses_owner_channel_and_skips_null_user_id(self):
         fake_redis = _FakeRedis()

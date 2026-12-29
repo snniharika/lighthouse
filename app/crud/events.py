@@ -1,5 +1,10 @@
 from sqlalchemy.orm import Session
 from app.models.models import Event
+from app.models.models import OutboxMessage
+from app.reliability import OUTBOX_PENDING
+from app.reliability import PROCESS_EVENT
+from app.reliability import EVENT_PENDING
+from app.reliability import PUBLISH_EVENT
 from datetime import datetime
 
 
@@ -15,10 +20,32 @@ def create_event(
         severity=severity,
         message=message,
         user_id=user_id,
+        processing_status=EVENT_PENDING,
     )
 
-    db.add(event)
-    db.commit()
+    try:
+        db.add(event)
+        db.flush()
+        db.add(
+            OutboxMessage(
+                event_id=event.id,
+                kind=PROCESS_EVENT,
+                dedupe_key=f"event:{event.id}:process:0",
+                status=OUTBOX_PENDING,
+            )
+        )
+        db.add(
+            OutboxMessage(
+                event_id=event.id,
+                kind=PUBLISH_EVENT,
+                dedupe_key=f"event:{event.id}:publish",
+                status=OUTBOX_PENDING,
+            )
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     db.refresh(event)
 
     return event

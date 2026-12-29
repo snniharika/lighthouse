@@ -7,7 +7,6 @@ from fastapi import Depends
 from fastapi import Request
 from fastapi import status
 from app.rate_limit import limiter
-import time
 from sqlalchemy.orm import Session
 
 from datetime import datetime
@@ -18,11 +17,6 @@ from app.dependencies import get_db
 from app.dependencies import get_current_user
 from app.schemas.schemas import EventCreate
 from app.schemas.schemas import EventResponse
-from app.constants import user_event_channel
-from app.tasks import process_event
-
-import json
-from app.redis_client import get_redis
 
 router = APIRouter(
     prefix="/events",
@@ -50,27 +44,6 @@ async def ingest_event(
         message=event_data.message,
         user_id=current_user.id,
     )
-    queued_at = time.time()
-    process_event.delay(event.id,queued_at)
-    redis = get_redis()
-
-    try:
-        await redis.publish(
-            user_event_channel(event.user_id),
-            json.dumps(
-                {
-                    "id": event.id,
-                    "source": event.source,
-                    "severity": event.severity,
-                    "message": event.message,
-                    "timestamp": event.timestamp.isoformat(),
-                    "user_id": event.user_id,
-                }
-            ),
-        )
-    finally:
-        await redis.aclose()
-
     return event
 
 

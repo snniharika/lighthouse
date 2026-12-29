@@ -16,8 +16,9 @@ if REDIS_URL is None:
     )
 
 
-def get_redis():
+def get_redis(socket_timeout: float | None = None):
     return redis.from_url(
         REDIS_URL,
         decode_responses=True,
+        socket_timeout=socket_timeout,
     )

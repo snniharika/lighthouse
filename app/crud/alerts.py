@@ -22,6 +22,7 @@ def create_alert(
     severity: AlertSeverity,
     source_identifier: str | None,
     description: str,
+    commit: bool = True,
 ) -> Alert:
     _validate_user_id(user_id)
 
@@ -34,8 +35,10 @@ def create_alert(
     )
 
     db.add(alert)
-    db.commit()
-    db.refresh(alert)
+    db.flush()
+    if commit:
+        db.commit()
+        db.refresh(alert)
 
     return alert
 

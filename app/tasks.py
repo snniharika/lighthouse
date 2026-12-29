@@ -1,138 +1,667 @@
-import time
-
-
-from app.celery_app import celery_app
-from app.es_client import index_event
-from app.database import SessionLocal
-
-from app.models.models import Event
-from app.models.models import Alert
-
-from app.detection.rules import run_all_rules
-
-from app.redis_client import get_redis
-
-from app.constants import user_alert_channel
-from app.constants import user_alert_summary_channel
-
+import asyncio
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
-
-import asyncio
 import json
+import logging
+import time
+from uuid import uuid4
+
+from app.celery_app import celery_app
+from app.constants import user_alert_channel
+from app.constants import user_alert_summary_channel
+from app.constants import user_event_channel
+from app.database import SessionLocal
+from app.detection.rules import run_all_rules
+from app.es_client import index_event
+from app.models.models import Alert
+from app.models.models import AlertSeverity
+from app.models.models import Event
+from app.models.models import OutboxMessage
+from app.redis_client import get_redis
+from app.reliability import EVENT_DEAD_LETTER
+from app.reliability import EVENT_FAILED
+from app.reliability import EVENT_MAX_ATTEMPTS
+from app.reliability import EVENT_PENDING
+from app.reliability import EVENT_PROCESSING
+from app.reliability import EVENT_PROCESSING_LEASE_SECONDS
+from app.reliability import EVENT_PROCESSED
+from app.reliability import EVENT_RETRY_BASE_SECONDS
+from app.reliability import EVENT_RETRY_MAX_SECONDS
+from app.reliability import INDEX_EVENT
+from app.reliability import is_retryable_error
+from app.reliability import OUTBOX_BATCH_SIZE
+from app.reliability import OUTBOX_DEAD_LETTER
+from app.reliability import OUTBOX_DISPATCHED
+from app.reliability import OUTBOX_LEASE_SECONDS
+from app.reliability import OUTBOX_MAX_ATTEMPTS
+from app.reliability import OUTBOX_NETWORK_TIMEOUT_SECONDS
+from app.reliability import OUTBOX_PENDING
+from app.reliability import OUTBOX_PROCESSING
+from app.reliability import OUTBOX_RETRY_BASE_SECONDS
+from app.reliability import OUTBOX_RETRY_MAX_SECONDS
+from app.reliability import PROCESS_EVENT
+from app.reliability import PUBLISH_ALERT
+from app.reliability import PUBLISH_EVENT
+from app.reliability import RECOVERY_BATCH_SIZE
+from app.reliability import retry_delay_seconds
+from app.reliability import safe_error_message
+
+logger = logging.getLogger(__name__)
 
 
-@celery_app.task(
-    name="app.tasks.process_event"
-)
-def process_event(
+def _event_payload(event: Event) -> dict:
+    return {
+        "id": event.id,
+        "source": event.source,
+        "severity": event.severity,
+        "message": event.message,
+        "timestamp": event.timestamp.isoformat(),
+        "user_id": event.user_id,
+    }
+
+
+def _alert_payload(alert: Alert) -> dict:
+    return {
+        "id": alert.id,
+        "alert_type": alert.alert_type.value,
+        "severity": alert.severity.value,
+        "source_identifier": alert.source_identifier,
+        "description": alert.description,
+        "created_at": alert.created_at.isoformat(),
+        "resolved": alert.resolved,
+    }
+
+
+def _is_after(value: datetime | None, cutoff: datetime) -> bool:
+    if value is None:
+        return False
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value > cutoff
+
+
+def _add_outbox_message(
+    db,
     event_id: int,
-    queued_at: float,
-):
-    processing_start = time.perf_counter()
+    kind: str,
+    dedupe_key: str,
+    alert_id: int | None = None,
+    available_at: datetime | None = None,
+) -> None:
+    db.add(
+        OutboxMessage(
+            event_id=event_id,
+            alert_id=alert_id,
+            kind=kind,
+            dedupe_key=dedupe_key,
+            status=OUTBOX_PENDING,
+            available_at=available_at or datetime.now(timezone.utc),
+        )
+    )
 
+
+def _claim_event_for_processing(event_id: int) -> str | None:
     db = SessionLocal()
-
+    now = datetime.now(timezone.utc)
     try:
         event = (
             db.query(Event)
-            .filter(
-                Event.id == event_id
-            )
+            .filter(Event.id == event_id)
+            .with_for_update(skip_locked=True)
             .first()
         )
+        if event is None or event.processing_status in (
+            EVENT_PROCESSED,
+            EVENT_DEAD_LETTER,
+        ):
+            db.rollback()
+            return None
 
-        if not event:
-            return
+        if event.processing_status == EVENT_PROCESSING:
+            if _is_after(event.processing_lease_until, now):
+                db.rollback()
+                return None
+            _record_expired_event_claim(db, event, now)
+            db.commit()
+            return None
 
-        created_alerts = run_all_rules(
-            db=db,
-            event=event,
+        if _is_after(event.next_retry_at, now):
+            db.rollback()
+            return None
+
+        if event.processing_attempts >= EVENT_MAX_ATTEMPTS:
+            event.processing_status = EVENT_DEAD_LETTER
+            event.processing_token = None
+            event.processing_lease_until = None
+            db.commit()
+            return None
+
+        token = str(uuid4())
+        event.processing_status = EVENT_PROCESSING
+        event.processing_attempts += 1
+        event.processing_token = token
+        event.processing_started_at = now
+        event.processing_lease_until = now + timedelta(
+            seconds=EVENT_PROCESSING_LEASE_SECONDS
         )
-
-        index_event(
-            event_id=event.id,
-            event_data={
-                "source": event.source,
-                "severity": event.severity,
-                "message": event.message,
-                "timestamp": event.timestamp.isoformat(),
-                "user_id": event.user_id,
-            },
-        )
-
-        for new_alert in created_alerts:
-            asyncio.run(
-                publish_alert(
-                    new_alert
-                )
-            )
-
-        processing_end = time.perf_counter()
-
-        processing_latency_ms = (
-            processing_end - processing_start
-        ) * 1000
-
-        end_to_end_latency_ms = (
-            time.time() - queued_at
-        ) * 1000
-
-        print(
-    f"[BENCHMARK] "
-    f"event={event.id} "
-    f"processing={processing_latency_ms:.3f}ms "
-    f"end_to_end={end_to_end_latency_ms:.3f}ms"
-    )
-
+        event.next_retry_at = None
+        db.commit()
+        return token
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 
 
-async def publish_alert(
-    alert: Alert,
-):
-    if alert.user_id is None:
+def _record_expired_event_claim(db, event: Event, now: datetime) -> None:
+    error = "Processing lease expired before completion"
+    event.processing_token = None
+    event.processing_started_at = None
+    event.processing_lease_until = None
+    event.last_processing_error = error
+
+    if event.processing_attempts >= EVENT_MAX_ATTEMPTS:
+        event.processing_status = EVENT_DEAD_LETTER
         return
 
-    redis = get_redis()
-
-    try:
-        await redis.publish(
-            user_alert_channel(alert.user_id),
-            json.dumps(
-                {
-                    "id": alert.id,
-                    "alert_type": alert.alert_type.value,
-                    "severity": alert.severity.value,
-                    "source_identifier": alert.source_identifier,
-                    "description": alert.description,
-                    "created_at": alert.created_at.isoformat(),
-                    "resolved": alert.resolved,
-                }
-            ),
+    event.processing_status = EVENT_FAILED
+    event.next_retry_at = now + timedelta(
+        seconds=retry_delay_seconds(
+            event.processing_attempts,
+            EVENT_RETRY_BASE_SECONDS,
+            EVENT_RETRY_MAX_SECONDS,
         )
+    )
+    _add_outbox_message(
+        db,
+        event.id,
+        PROCESS_EVENT,
+        f"event:{event.id}:process:{event.processing_attempts}",
+        available_at=event.next_retry_at,
+    )
 
+
+def _record_event_failure(event_id: int, token: str, error: Exception) -> None:
+    db = SessionLocal()
+    now = datetime.now(timezone.utc)
+    try:
+        event = (
+            db.query(Event)
+            .filter(Event.id == event_id)
+            .with_for_update()
+            .first()
+        )
+        if (
+            event is None
+            or event.processing_status != EVENT_PROCESSING
+            or event.processing_token != token
+        ):
+            db.rollback()
+            return
+
+        event.last_processing_error = safe_error_message(error)
+        event.processing_token = None
+        event.processing_started_at = None
+        event.processing_lease_until = None
+        if (
+            not is_retryable_error(error)
+            or event.processing_attempts >= EVENT_MAX_ATTEMPTS
+        ):
+            event.processing_status = EVENT_DEAD_LETTER
+            event.next_retry_at = None
+        else:
+            event.processing_status = EVENT_FAILED
+            event.next_retry_at = now + timedelta(
+                seconds=retry_delay_seconds(
+                    event.processing_attempts,
+                    EVENT_RETRY_BASE_SECONDS,
+                    EVENT_RETRY_MAX_SECONDS,
+                )
+            )
+            _add_outbox_message(
+                db,
+                event.id,
+                PROCESS_EVENT,
+                f"event:{event.id}:process:{event.processing_attempts}",
+                available_at=event.next_retry_at,
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.tasks.process_event")
+def process_event(event_id: int, queued_at: float | None = None):
+    processing_start = time.perf_counter()
+    token = _claim_event_for_processing(event_id)
+    if token is None:
+        return False
+
+    db = SessionLocal()
+    try:
+        event = (
+            db.query(Event)
+            .filter(Event.id == event_id)
+            .with_for_update()
+            .first()
+        )
+        if (
+            event is None
+            or event.processing_status != EVENT_PROCESSING
+            or event.processing_token != token
+        ):
+            db.rollback()
+            return False
+
+        created_alerts = run_all_rules(db=db, event=event, commit=False)
+        db.flush()
+        event.processing_status = EVENT_PROCESSED
+        event.processed_at = datetime.now(timezone.utc)
+        event.processing_token = None
+        event.processing_started_at = None
+        event.processing_lease_until = None
+        event.next_retry_at = None
+        event.last_processing_error = None
+
+        _add_outbox_message(
+            db, event.id, INDEX_EVENT, f"event:{event.id}:index"
+        )
+        for alert in created_alerts:
+            _add_outbox_message(
+                db,
+                event.id,
+                PUBLISH_ALERT,
+                f"event:{event.id}:alert:{alert.id}:publish",
+                alert_id=alert.id,
+            )
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.error(
+            "Event processing failed event_id=%s error=%s",
+            event_id,
+            safe_error_message(exc),
+        )
+        _record_event_failure(event_id, token, exc)
+        return False
+    finally:
+        db.close()
+
+    elapsed_ms = (time.perf_counter() - processing_start) * 1000
+    queued_ms = (
+        (time.time() - queued_at) * 1000 if queued_at is not None else None
+    )
+    logger.info(
+        "Event processed event_id=%s processing_ms=%.3f queue_ms=%s",
+        event_id,
+        elapsed_ms,
+        f"{queued_ms:.3f}" if queued_ms is not None else "unknown",
+    )
+    return True
+
+
+async def _publish_event_payload(payload: dict) -> None:
+    redis = get_redis(socket_timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS)
+    try:
+        await asyncio.wait_for(
+            redis.publish(
+                user_event_channel(payload["user_id"]),
+                json.dumps(payload),
+            ),
+            timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS,
+        )
     finally:
         await redis.aclose()
 
 
-@celery_app.task(
-    name="app.tasks.generate_alert_summary"
-)
-def generate_alert_summary():
+async def _publish_alert_payload(user_id: int, payload: dict) -> None:
+    redis = get_redis(socket_timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS)
+    try:
+        await asyncio.wait_for(
+            redis.publish(
+                user_alert_channel(user_id),
+                json.dumps(payload),
+            ),
+            timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS,
+        )
+    finally:
+        await redis.aclose()
 
+
+async def publish_alert(alert: Alert):
+    if alert.user_id is None:
+        return
+    await _publish_alert_payload(alert.user_id, _alert_payload(alert))
+
+
+def _claim_outbox_batch(limit: int) -> list[dict]:
     db = SessionLocal()
+    now = datetime.now(timezone.utc)
+    claims = []
+    try:
+        messages = (
+            db.query(OutboxMessage)
+            .filter(
+                OutboxMessage.status == OUTBOX_PENDING,
+                OutboxMessage.available_at <= now,
+            )
+            .order_by(OutboxMessage.id)
+            .with_for_update(skip_locked=True)
+            .limit(limit)
+            .all()
+        )
+        for message in messages:
+            token = str(uuid4())
+            message.status = OUTBOX_PROCESSING
+            message.attempt_count += 1
+            message.lease_until = now + timedelta(seconds=OUTBOX_LEASE_SECONDS)
+            message.claim_token = token
+            claims.append(
+                {
+                    "id": message.id,
+                    "event_id": message.event_id,
+                    "alert_id": message.alert_id,
+                    "kind": message.kind,
+                    "attempt_count": message.attempt_count,
+                    "claim_token": token,
+                }
+            )
+        db.commit()
+        return claims
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
+
+def _load_event_payload(event_id: int) -> dict:
+    db = SessionLocal()
+    try:
+        event = db.query(Event).filter(Event.id == event_id).first()
+        if event is None:
+            raise LookupError(f"Event {event_id} no longer exists")
+        return _event_payload(event)
+    finally:
+        db.close()
+
+
+def _load_alert(alert_id: int) -> tuple[int, dict]:
+    db = SessionLocal()
+    try:
+        alert = db.query(Alert).filter(Alert.id == alert_id).first()
+        if alert is None or alert.user_id is None:
+            raise LookupError(f"Alert {alert_id} is unavailable for publication")
+        return alert.user_id, _alert_payload(alert)
+    finally:
+        db.close()
+
+
+def _renew_outbox_lease(claim: dict) -> bool:
+    db = SessionLocal()
+    now = datetime.now(timezone.utc)
+    try:
+        message = (
+            db.query(OutboxMessage)
+            .filter(
+                OutboxMessage.id == claim["id"],
+                OutboxMessage.status == OUTBOX_PROCESSING,
+                OutboxMessage.claim_token == claim["claim_token"],
+                OutboxMessage.lease_until > now,
+            )
+            .with_for_update()
+            .first()
+        )
+        if message is None:
+            db.rollback()
+            return False
+        message.lease_until = now + timedelta(seconds=OUTBOX_LEASE_SECONDS)
+        db.commit()
+        return True
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _dispatch_outbox_claim(claim: dict) -> bool:
+    kind = claim["kind"]
+    event_id = claim["event_id"]
+    if kind == PROCESS_EVENT:
+        payload = None
+    elif kind == INDEX_EVENT:
+        payload = _load_event_payload(event_id)
+    elif kind == PUBLISH_EVENT:
+        payload = _load_event_payload(event_id)
+    elif kind == PUBLISH_ALERT:
+        user_id, payload = _load_alert(claim["alert_id"])
+    else:
+        raise ValueError(f"Unsupported outbox kind: {kind}")
+
+    if not _renew_outbox_lease(claim):
+        return False
+
+    if kind == PROCESS_EVENT:
+        process_event.apply_async(args=[event_id], retry=False)
+    elif kind == INDEX_EVENT:
+        index_event(event_id=event_id, event_data=payload)
+    elif kind == PUBLISH_EVENT:
+        asyncio.run(_publish_event_payload(payload))
+    else:
+        asyncio.run(_publish_alert_payload(user_id, payload))
+    return True
+
+
+def _mark_outbox_dispatched(claim: dict) -> None:
+    db = SessionLocal()
+    try:
+        message = (
+            db.query(OutboxMessage)
+            .filter(
+                OutboxMessage.id == claim["id"],
+                OutboxMessage.status == OUTBOX_PROCESSING,
+                OutboxMessage.claim_token == claim["claim_token"],
+            )
+            .with_for_update()
+            .first()
+        )
+        if message is not None:
+            message.status = OUTBOX_DISPATCHED
+            message.dispatched_at = datetime.now(timezone.utc)
+            message.lease_until = None
+            message.claim_token = None
+            message.last_error = None
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _mark_outbox_failed(claim: dict, error: Exception) -> None:
+    db = SessionLocal()
+    now = datetime.now(timezone.utc)
+    try:
+        message = (
+            db.query(OutboxMessage)
+            .filter(
+                OutboxMessage.id == claim["id"],
+                OutboxMessage.status == OUTBOX_PROCESSING,
+                OutboxMessage.claim_token == claim["claim_token"],
+            )
+            .with_for_update()
+            .first()
+        )
+        if message is None:
+            db.rollback()
+            return
+
+        message.last_error = safe_error_message(error)
+        message.lease_until = None
+        message.claim_token = None
+        if (
+            not is_retryable_error(error)
+            or message.attempt_count >= OUTBOX_MAX_ATTEMPTS
+        ):
+            message.status = OUTBOX_DEAD_LETTER
+            if message.kind == PROCESS_EVENT:
+                event = (
+                    db.query(Event)
+                    .filter(Event.id == message.event_id)
+                    .with_for_update()
+                    .first()
+                )
+                if event is not None and event.processing_status in (
+                    EVENT_PENDING,
+                    EVENT_FAILED,
+                ):
+                    event.processing_status = EVENT_DEAD_LETTER
+                    event.next_retry_at = None
+                    event.last_processing_error = message.last_error
+        else:
+            message.status = OUTBOX_PENDING
+            message.available_at = now + timedelta(
+                seconds=retry_delay_seconds(
+                    message.attempt_count,
+                    OUTBOX_RETRY_BASE_SECONDS,
+                    OUTBOX_RETRY_MAX_SECONDS,
+                )
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.tasks.dispatch_outbox")
+def dispatch_outbox(limit: int = OUTBOX_BATCH_SIZE) -> int:
+    claims = _claim_outbox_batch(limit)
+    dispatched = 0
+    for claim in claims:
+        try:
+            if not _dispatch_outbox_claim(claim):
+                continue
+            _mark_outbox_dispatched(claim)
+            dispatched += 1
+        except Exception as exc:
+            logger.error(
+                "Outbox dispatch failed message_id=%s kind=%s error=%s",
+                claim["id"],
+                claim["kind"],
+                safe_error_message(exc),
+            )
+            _mark_outbox_failed(claim, exc)
+    return dispatched
+
+
+def _recover_stale_outbox(now: datetime) -> int:
+    db = SessionLocal()
+    recovered = 0
+    try:
+        messages = (
+            db.query(OutboxMessage)
+            .filter(
+                OutboxMessage.status == OUTBOX_PROCESSING,
+                OutboxMessage.lease_until <= now,
+            )
+            .order_by(OutboxMessage.id)
+            .with_for_update(skip_locked=True)
+            .limit(RECOVERY_BATCH_SIZE)
+            .all()
+        )
+        for message in messages:
+            recovered += 1
+            message.last_error = "Dispatch lease expired before completion"
+            message.lease_until = None
+            message.claim_token = None
+            if message.attempt_count >= OUTBOX_MAX_ATTEMPTS:
+                message.status = OUTBOX_DEAD_LETTER
+                if message.kind == PROCESS_EVENT:
+                    event = (
+                        db.query(Event)
+                        .filter(Event.id == message.event_id)
+                        .with_for_update()
+                        .first()
+                    )
+                    if event is not None and event.processing_status in (
+                        EVENT_PENDING,
+                        EVENT_FAILED,
+                    ):
+                        event.processing_status = EVENT_DEAD_LETTER
+                        event.next_retry_at = None
+                        event.last_processing_error = message.last_error
+            else:
+                message.status = OUTBOX_PENDING
+                message.available_at = now + timedelta(
+                    seconds=retry_delay_seconds(
+                        message.attempt_count,
+                        OUTBOX_RETRY_BASE_SECONDS,
+                        OUTBOX_RETRY_MAX_SECONDS,
+                    )
+                )
+        db.commit()
+        return recovered
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _recover_stale_events(now: datetime) -> int:
+    db = SessionLocal()
+    recovered = 0
+    try:
+        events = (
+            db.query(Event)
+            .filter(
+                Event.processing_status == EVENT_PROCESSING,
+                Event.processing_lease_until <= now,
+            )
+            .order_by(Event.id)
+            .with_for_update(skip_locked=True)
+            .limit(RECOVERY_BATCH_SIZE)
+            .all()
+        )
+        for event in events:
+            _record_expired_event_claim(db, event, now)
+            recovered += 1
+        db.commit()
+        return recovered
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+@celery_app.task(name="app.tasks.recover_pipeline_state")
+def recover_pipeline_state() -> dict[str, int]:
+    now = datetime.now(timezone.utc)
+    return {
+        "outbox": _recover_stale_outbox(now),
+        "events": _recover_stale_events(now),
+    }
+
+
+@celery_app.task(name="app.tasks.generate_alert_summary")
+def generate_alert_summary():
+    db = SessionLocal()
     try:
         now = datetime.now(timezone.utc)
-        five_minutes_ago = now - timedelta(minutes=5)
-
         recent_alerts = (
             db.query(Alert)
             .filter(
-                Alert.created_at >= five_minutes_ago,
+                Alert.created_at >= now - timedelta(minutes=5),
                 Alert.user_id.isnot(None),
             )
             .all()
@@ -140,7 +669,6 @@ def generate_alert_summary():
 
         summaries: dict[int, dict] = {}
         generated_at = now.isoformat()
-
         for alert in recent_alerts:
             summary = summaries.setdefault(
                 alert.user_id,
@@ -152,37 +680,24 @@ def generate_alert_summary():
                 },
             )
             summary["total_alerts"] += 1
-
-            if alert.severity.value == "HIGH":
+            if alert.severity == AlertSeverity.HIGH:
                 summary["high"] += 1
-            elif alert.severity.value == "CRITICAL":
+            elif alert.severity == AlertSeverity.CRITICAL:
                 summary["critical"] += 1
 
         for user_id, summary in summaries.items():
-            asyncio.run(
-                publish_alert_summary(
-                    user_id,
-                    summary,
-                )
-            )
-
+            asyncio.run(publish_alert_summary(user_id, summary))
         return summaries
-
     finally:
         db.close()
 
 
-async def publish_alert_summary(
-    user_id: int,
-    summary: dict,
-):
+async def publish_alert_summary(user_id: int, summary: dict):
     redis = get_redis()
-
     try:
         await redis.publish(
             user_alert_summary_channel(user_id),
             json.dumps(summary),
         )
-
     finally:
         await redis.aclose()

@@ -25,6 +25,7 @@ SUCCESSFUL_LOGIN_MESSAGE = "successful_login"
 def check_brute_force(
     db: Session,
     event: Event,
+    commit: bool = True,
 ) -> Alert | None:
 
     if event.message != FAILED_LOGIN_MESSAGE:
@@ -71,6 +72,7 @@ def check_brute_force(
         alert_type=AlertType.BRUTE_FORCE,
         severity=AlertSeverity.HIGH,
         source_identifier=event.source,
+        commit=commit,
         description=(
             f"Detected {failed_attempts} failed login attempts "
             f"from {event.source} within "
@@ -82,6 +84,7 @@ def check_brute_force(
 def check_suspicious_auth(
     db: Session,
     event: Event,
+    commit: bool = True,
 ) -> Alert | None:
 
     if event.message != SUCCESSFUL_LOGIN_MESSAGE:
@@ -127,6 +130,7 @@ def check_suspicious_auth(
         alert_type=AlertType.SUSPICIOUS_AUTH,
         severity=AlertSeverity.CRITICAL,
         source_identifier=event.source,
+        commit=commit,
         description=(
             f"Detected successful login after "
             f"{failed_attempts} failed login attempts "
@@ -138,6 +142,7 @@ def check_suspicious_auth(
 def check_api_abuse(
     db: Session,
     event: Event,
+    commit: bool = True,
 ) -> Alert | None:
 
     window_start = (
@@ -181,6 +186,7 @@ def check_api_abuse(
         alert_type=AlertType.API_ABUSE,
         severity=AlertSeverity.HIGH,
         source_identifier=event.source,
+        commit=commit,
         description=(
             f"Detected {request_count} requests "
             f"from {event.source} within "
@@ -192,6 +198,7 @@ def check_api_abuse(
 def run_all_rules(
     db: Session,
     event: Event,
+    commit: bool = True,
 ) -> list[Alert]:
     created_alerts: list[Alert] = []
 
@@ -203,6 +210,7 @@ def run_all_rules(
         alert = rule(
             db=db,
             event=event,
+            commit=commit,
         )
         if alert is not None:
             created_alerts.append(alert)

@@ -426,7 +426,7 @@ class TestAlertOwnershipAndDetection(unittest.TestCase):
 
     # --- Celery process_event ---
 
-    def test_process_event_publishes_only_returned_alerts_without_count_or_latest_query(self):
+    def test_process_event_commits_returned_alerts_and_effects_once(self):
         event = self._add_events(self.user_a.id, "worker-src", "failed_login", 1)
         alert_1 = self.crud_alerts.create_alert(
             self.db,
@@ -444,47 +444,35 @@ class TestAlertOwnershipAndDetection(unittest.TestCase):
             source_identifier="worker-src",
             description="second",
         )
+        self.db.commit()
 
-        # Wrap db so any query(Alert) raises -> proves process_event never calls
-        # Alert.count() or order_by(Alert.id.desc()).
-        real_query = self.db.query
-        def guarded_query(entity, *args, **kwargs):
-            if entity is self.models.Alert:
-                raise AssertionError("process_event must not query Alert directly")
-            return real_query(entity, *args, **kwargs)
-
-        fake_session = MagicMock()
-        fake_session.query.side_effect = guarded_query
-        fake_session.close.return_value = None
-
-        published = []
-        async def fake_publish(alert):
-            published.append(alert)
-
-        with patch.object(self.tasks, "SessionLocal", return_value=fake_session), patch.object(
+        with patch.object(
+            self.tasks, "SessionLocal", self.Session
+        ), patch.object(
             self.tasks, "run_all_rules", return_value=[alert_1, alert_2]
-        ), patch.object(
-            self.tasks, "index_event"
-        ) as mock_index, patch.object(
-            self.tasks, "publish_alert", side_effect=fake_publish
-        ):
-            self.tasks.process_event(event.id, 1000.0)
+        ) as mock_rules:
+            self.assertTrue(self.tasks.process_event(event.id, 1000.0))
+            self.assertFalse(self.tasks.process_event(event.id, 1000.0))
 
-        mock_index.assert_called_once()
-        self.assertEqual([a.id for a in published], [alert_1.id, alert_2.id])
-
-        # Also verify nothing is published when run_all_rules returns []
-        published.clear()
-        with patch.object(self.tasks, "SessionLocal", return_value=fake_session), patch.object(
-            self.tasks, "run_all_rules", return_value=[]
-        ), patch.object(
-            self.tasks, "index_event"
-        ), patch.object(
-            self.tasks, "publish_alert", side_effect=fake_publish
-        ):
-            self.tasks.process_event(event.id, 1000.0)
-
-        self.assertEqual(published, [])
+        self.db.refresh(event)
+        self.assertEqual(event.processing_status, "PROCESSED")
+        mock_rules.assert_called_once()
+        self.assertEqual(
+            self.db.query(self.models.Alert).filter(
+                self.models.Alert.user_id == self.user_a.id
+            ).count(),
+            2,
+        )
+        outbox_kinds = {
+            row.kind
+            for row in self.db.query(self.models.OutboxMessage)
+            .filter(self.models.OutboxMessage.event_id == event.id)
+            .all()
+        }
+        self.assertEqual(
+            outbox_kinds,
+            {"INDEX_EVENT", "PUBLISH_ALERT"},
+        )
 
 
 if __name__ == "__main__":
