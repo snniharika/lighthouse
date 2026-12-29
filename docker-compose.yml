@@ -28,11 +28,20 @@ services:
 
     command: celery -A app.celery_app worker --loglevel=info
 
+    stop_grace_period: 5m
+
+    environment:
+      PROMETHEUS_MULTIPROC_DIR: /var/run/lighthouse-prometheus
+
+    expose:
+      - "8001"
+
     env_file:
       - .env
 
     volumes:
       - .:/app
+      - worker_metrics:/var/run/lighthouse-prometheus
 
     depends_on:
       - db
@@ -154,6 +163,7 @@ services:
 
     depends_on:
       - api
+      - celery_worker
 
     restart: unless-stopped
 
@@ -168,9 +178,14 @@ services:
     depends_on:
       - prometheus
 
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+
     restart: unless-stopped
 
 
 volumes:
   postgres_data:
   es_data:
+  worker_metrics:
