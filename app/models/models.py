@@ -44,6 +44,13 @@ class User(Base):
         nullable=False,
     )
 
+    is_admin: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="false",
+        nullable=False,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -106,6 +113,13 @@ class Event(Base):
     )
 
     processing_attempts: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default="0",
+        nullable=False,
+    )
+
+    processing_attempts_total: Mapped[int] = mapped_column(
         Integer,
         default=0,
         server_default="0",
@@ -340,4 +354,51 @@ class OutboxMessage(Base):
             "status",
             "lease_until",
         ),
+    )
+
+
+class EventRedrive(Base):
+    __tablename__ = "event_redrives"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    event_id: Mapped[int] = mapped_column(
+        ForeignKey("events.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    outbox_message_id: Mapped[int | None] = mapped_column(
+        ForeignKey("outbox_messages.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    actor_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    actor_username: Mapped[str] = mapped_column(String(50), nullable=False)
+    prior_processing_attempts: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
+    prior_outbox_attempts: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default="0",
+        nullable=False,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "prior_processing_attempts >= 0",
+            name="ck_event_redrives_processing_attempts",
+        ),
+        CheckConstraint(
+            "prior_outbox_attempts >= 0",
+            name="ck_event_redrives_outbox_attempts",
+        ),
+        Index("ix_event_redrives_event_id", "event_id"),
     )

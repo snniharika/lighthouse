@@ -1,4 +1,6 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import as_completed
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -45,6 +47,7 @@ from app.reliability import is_retryable_error
 from app.reliability import OUTBOX_BATCH_SIZE
 from app.reliability import OUTBOX_DEAD_LETTER
 from app.reliability import OUTBOX_DISPATCHED
+from app.reliability import OUTBOX_DISPATCH_CONCURRENCY
 from app.reliability import OUTBOX_LEASE_SECONDS
 from app.reliability import OUTBOX_MAX_ATTEMPTS
 from app.reliability import OUTBOX_NETWORK_TIMEOUT_SECONDS
@@ -160,6 +163,7 @@ def _claim_event_for_processing(event_id: int) -> str | None:
         token = str(uuid4())
         event.processing_status = EVENT_PROCESSING
         event.processing_attempts += 1
+        event.processing_attempts_total += 1
         event.processing_token = token
         event.processing_started_at = now
         event.processing_lease_until = now + timedelta(
@@ -606,29 +610,53 @@ def _mark_outbox_failed(claim: dict, error: Exception) -> None:
         db.close()
 
 
+def _dispatch_and_record_claim(claim: dict) -> bool:
+    dispatch_started = time.perf_counter()
+    try:
+        if not _dispatch_outbox_claim(claim):
+            return False
+        if not _mark_outbox_dispatched(claim):
+            return False
+        OUTBOX_DISPATCHED_METRIC.inc()
+        OUTBOX_DISPATCH_DURATION.observe(
+            time.perf_counter() - dispatch_started
+        )
+        return True
+    except Exception as exc:
+        logger.error(
+            "Outbox dispatch failed message_id=%s kind=%s error=%s",
+            claim["id"],
+            claim["kind"],
+            safe_error_message(exc),
+        )
+        _mark_outbox_failed(claim, exc)
+        return False
+
+
 @celery_app.task(name="app.tasks.dispatch_outbox")
 def dispatch_outbox(limit: int = OUTBOX_BATCH_SIZE) -> int:
-    claims = _claim_outbox_batch(limit)
+    if limit <= 0:
+        return 0
+
     dispatched = 0
-    for claim in claims:
-        try:
-            dispatch_started = time.perf_counter()
-            if not _dispatch_outbox_claim(claim):
-                continue
-            if _mark_outbox_dispatched(claim):
-                OUTBOX_DISPATCHED_METRIC.inc()
-                OUTBOX_DISPATCH_DURATION.observe(
-                    time.perf_counter() - dispatch_started
-                )
-                dispatched += 1
-        except Exception as exc:
-            logger.error(
-                "Outbox dispatch failed message_id=%s kind=%s error=%s",
-                claim["id"],
-                claim["kind"],
-                safe_error_message(exc),
-            )
-            _mark_outbox_failed(claim, exc)
+    remaining = limit
+    while remaining:
+        claims = _claim_outbox_batch(
+            min(remaining, OUTBOX_DISPATCH_CONCURRENCY)
+        )
+        if not claims:
+            break
+        remaining -= len(claims)
+        if len(claims) == 1:
+            dispatched += int(_dispatch_and_record_claim(claims[0]))
+            continue
+        with ThreadPoolExecutor(max_workers=len(claims)) as executor:
+            futures = [
+                executor.submit(_dispatch_and_record_claim, claim)
+                for claim in claims
+            ]
+            for future in as_completed(futures):
+                dispatched += int(future.result())
     return dispatched
 
 

@@ -474,6 +474,8 @@ class TestEventPipelineReliability(unittest.TestCase):
         with patch.object(
             self.tasks, "SessionLocal", self.Session
         ), patch.object(
+            self.tasks, "OUTBOX_DISPATCH_CONCURRENCY", 1
+        ), patch.object(
             self.tasks, "index_event"
         ) as index, patch.object(
             self.tasks, "get_redis", return_value=fake_redis

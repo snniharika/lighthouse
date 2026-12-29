@@ -44,30 +44,57 @@ def summarize_submissions(results):
     }
 
 
-def summarize_persisted_state(event_rows, outbox_rows):
-    state_counts = Counter(status for status, _attempts in event_rows)
-    event_attempts = sum(attempts for _status, attempts in event_rows)
-    event_retries = sum(max(attempts - 1, 0) for _status, attempts in event_rows)
+def summarize_persisted_state(
+    event_rows,
+    outbox_rows,
+    prior_outbox_attempts=(),
+):
+    state_counts = Counter(status for status, _attempts, _total in event_rows)
+    event_attempts = sum(total for _status, _attempts, total in event_rows)
+    event_retries = sum(
+        1
+        for _status, _attempts, kind, dedupe_key in outbox_rows
+        if kind == "PROCESS_EVENT"
+        and ":process:" in dedupe_key
+        and dedupe_key.rsplit(":", 1)[-1].isdigit()
+        and int(dedupe_key.rsplit(":", 1)[-1]) > 0
+    )
     resolved_processing_attempts = 0
     failed_processing_attempts = 0
 
-    for status, attempts in event_rows:
+    for status, attempts, total_attempts_for_event in event_rows:
+        prior_failed_attempts = max(total_attempts_for_event - attempts, 0)
+        failed_processing_attempts += prior_failed_attempts
         if status == "PROCESSED":
-            resolved_processing_attempts += attempts
+            resolved_processing_attempts += total_attempts_for_event
             failed_processing_attempts += max(attempts - 1, 0)
         elif status in ("FAILED", "DEAD_LETTER"):
-            resolved_processing_attempts += attempts
+            resolved_processing_attempts += total_attempts_for_event
             failed_processing_attempts += attempts
         elif status == "PROCESSING":
-            prior_attempts = max(attempts - 1, 0)
-            resolved_processing_attempts += prior_attempts
-            failed_processing_attempts += prior_attempts
+            resolved_processing_attempts += max(
+                total_attempts_for_event - 1, 0
+            )
+            failed_processing_attempts += max(attempts - 1, 0)
+        elif status == "PENDING":
+            resolved_processing_attempts += total_attempts_for_event
 
-    outbox_state_counts = Counter(status for status, _attempts in outbox_rows)
-    outbox_attempts = sum(attempts for _status, attempts in outbox_rows)
-    outbox_retries = sum(
-        max(attempts - 1, 0) for _status, attempts in outbox_rows
+    outbox_state_counts = Counter(
+        status for status, _attempts, _kind, _key in outbox_rows
     )
+    outbox_attempts = sum(
+        attempts for _status, attempts, _kind, _key in outbox_rows
+    )
+    outbox_retries = sum(
+        max(attempts - 1, 0)
+        for _status, attempts, _kind, _key in outbox_rows
+    )
+    prior_outbox_retries = sum(
+        max(attempts - 1, 0)
+        for attempts in prior_outbox_attempts
+    )
+    outbox_attempts += sum(prior_outbox_attempts)
+    outbox_retries += prior_outbox_retries
     total_attempts = event_attempts + outbox_attempts
     total_retries = event_retries + outbox_retries
 
@@ -164,14 +191,17 @@ def wait_for_pipeline_completion(event_ids, timeout_seconds, benchmark_started):
             while True:
                 cursor.execute(
                     """
-                    SELECT processing_status, processing_attempts
+                    SELECT processing_status, processing_attempts,
+                           processing_attempts_total
                     FROM events
                     WHERE id = ANY(%s)
                     """,
                     (event_ids,),
                 )
                 event_rows = cursor.fetchall()
-                state_counts = Counter(status for status, _attempts in event_rows)
+                state_counts = Counter(
+                    status for status, _attempts, _total in event_rows
+                )
                 terminal_events = (
                     state_counts["PROCESSED"] + state_counts["DEAD_LETTER"]
                 )
@@ -207,13 +237,24 @@ def wait_for_pipeline_completion(event_ids, timeout_seconds, benchmark_started):
 
             cursor.execute(
                 """
-                SELECT status, attempt_count
+                SELECT status, attempt_count, kind, dedupe_key
                 FROM outbox_messages
                 WHERE event_id = ANY(%s)
                 """,
                 (event_ids,),
             )
             outbox_rows = cursor.fetchall()
+            cursor.execute(
+                """
+                SELECT prior_outbox_attempts
+                FROM event_redrives
+                WHERE event_id = ANY(%s)
+                """,
+                (event_ids,),
+            )
+            prior_outbox_attempts = [
+                row[0] for row in cursor.fetchall()
+            ]
 
             cursor.execute(
                 """
@@ -241,7 +282,11 @@ def wait_for_pipeline_completion(event_ids, timeout_seconds, benchmark_started):
     if not pipeline_elapsed:
         pipeline_elapsed = time.perf_counter() - benchmark_started
     return {
-        "persisted": summarize_persisted_state(event_rows, outbox_rows),
+        "persisted": summarize_persisted_state(
+            event_rows,
+            outbox_rows,
+            prior_outbox_attempts,
+        ),
         "event_latencies": event_latencies,
         "outbox_latencies": outbox_latencies,
         "missing_events": max(len(event_ids) - len(event_rows), 0),

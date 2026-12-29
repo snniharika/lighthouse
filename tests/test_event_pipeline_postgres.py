@@ -122,6 +122,7 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
 
     def setUp(self):
         self.db = self.Session()
+        self.db.execute(delete(self.models.EventRedrive))
         self.db.execute(delete(self.models.OutboxMessage))
         self.db.execute(delete(self.models.Alert))
         self.db.execute(delete(self.models.Event))
@@ -178,6 +179,35 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
         ).one()
         self.assertEqual(message.status, "PROCESSING")
         self.assertEqual(message.claim_token, claimed["claim_token"])
+
+    def test_outbox_side_effects_dispatch_concurrently_after_durable_claim(self):
+        event = self._create_event()
+        barrier = threading.Barrier(2)
+        dispatched_ids = []
+        dispatched_lock = threading.Lock()
+
+        def wait_until_both_claims_are_running(claim):
+            barrier.wait(timeout=10)
+            with dispatched_lock:
+                dispatched_ids.append(claim["id"])
+            return True
+
+        with patch.object(
+            self.tasks, "SessionLocal", self.Session
+        ), patch.object(
+            self.tasks,
+            "_dispatch_outbox_claim",
+            side_effect=wait_until_both_claims_are_running,
+        ):
+            self.assertEqual(self.tasks.dispatch_outbox(limit=2), 2)
+
+        self.assertEqual(len(set(dispatched_ids)), 2)
+        messages = (
+            self.db.query(self.models.OutboxMessage)
+            .filter_by(event_id=event.id)
+            .all()
+        )
+        self.assertEqual({message.status for message in messages}, {"DISPATCHED"})
 
     def test_two_workers_process_event_and_alerts_only_once(self):
         event = self._create_event()

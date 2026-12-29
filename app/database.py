@@ -36,7 +36,7 @@ DATABASE_URL = _load_database_url()
 
 engine = create_engine(
     DATABASE_URL,
-    echo=True,
+    echo=False,
 )
 
 
