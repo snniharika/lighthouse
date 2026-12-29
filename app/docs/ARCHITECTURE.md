@@ -10,7 +10,7 @@ Incoming events are processed asynchronously by Celery workers, where detection 
 
 For efficient log search and analytics, processed events are indexed into Elasticsearch and visualized through Kibana dashboards.
 
-The platform also includes an observability layer. FastAPI exposes runtime metrics through the /metrics endpoint, Prometheus collects these metrics, Grafana visualizes them through dashboards for monitoring application health and performance.
+The observability layer exposes FastAPI request/runtime metrics and event-pipeline metrics to Prometheus. Pipeline counters and processing histograms are recorded in the API and Celery worker processes; the worker exports its aggregate metrics on an internal-only endpoint. Grafana provisions its Prometheus datasource and Lighthouse event-pipeline dashboard from repository configuration.
 
 ## Tech Stack
 
@@ -44,7 +44,7 @@ Alert notifications are published through Redis so that monitoring systems and f
 
 Celery Beat runs scheduled background tasks independently of the API. A periodic task generates alert summaries at fixed intervals for monitoring and reporting.
 
-FastAPI also exposes runtime metrics through the `/metrics` endpoint. Prometheus periodically scrapes these metrics and stores them as time-series data. Grafana queries Prometheus and displays dashboards that monitor request traffic, request latency, CPU usage, memory usage, and Python runtime metrics. Monitoring pipeline operates independently of security event processing pipeline.
+FastAPI exposes HTTP and pipeline metrics through `/metrics`; Celery worker pipeline metrics are exported on its internal `/metrics` endpoint. The metrics include accepted and processed event counts, processing latency, outbox states and dispatch results, retry/recovery activity, dead letters, task failures, and Redis/Elasticsearch failures. Labels are bounded and omit user and event identifiers. Grafana provisions the dashboard and Prometheus datasource automatically. Database-backed outbox state is collected at scrape time, so that gauge is unavailable while PostgreSQL is unreachable.
 
 ## Database Design
 
@@ -88,9 +88,7 @@ Kibana is connected to Elasticsearch to visualize indexed event data through das
 
 ## Application Monitoring
 
-Prometheus is used to monitor the Lighthouse application itself rather than security events. The FastAPI application exposes runtime metrics through the `/metrics` endpoint, including HTTP request statistics, request latency, CPU usage, memory usage, and Python runtime information.
-
-Prometheus periodically collects these metrics and stores them as time-series data. Grafana connects to Prometheus and visualizes the collected metrics through dashboards. These dashboards provide an overview of application health and performance while the platform is running.
+Prometheus monitors application and pipeline health rather than security-event contents. FastAPI exposes HTTP and pipeline metrics on `/metrics`; the Celery worker exports aggregate pipeline counters and histograms on its internal `/metrics` endpoint. Grafana provisions the Prometheus datasource and pipeline dashboard on startup. Pipeline labels contain only bounded categories and never contain user IDs, event IDs, or payload data.
 
 The monitoring stack is kept separate from the security monitoring pipeline. Elasticsearch and Kibana are responsible for searching and visualizing security events, while Prometheus and Grafana focus on monitoring the application's operational behaviour.
 

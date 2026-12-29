@@ -18,7 +18,7 @@ Built with **FastAPI**, **PostgreSQL**, **Redis**, **Celery**, **Elasticsearch**
 - **Alert management** — auto-generated alerts stored in PostgreSQL with dedicated retrieval and stats endpoints
 - **Scheduled background jobs** via Celery Beat (e.g. periodic alert summaries) and worker monitoring via Flower
 - **Full-text search & dashboards** — events indexed into Elasticsearch, visualized in Kibana
-- **Application observability** — Prometheus metrics scraped from `/metrics`, visualized in Grafana (request latency, throughput, CPU/memory, runtime stats)
+- **Application observability** — Prometheus API and worker metrics, with a provisioned Grafana event-pipeline dashboard
 - **Fully containerized** — one-command spin-up of the entire stack via Docker Compose
 
 ---
@@ -200,7 +200,7 @@ docker-compose exec api alembic upgrade head
 | WS | `/ws/stream` | Real-time event stream |
 | WS | `/ws/alerts` | Real-time alert stream |
 | GET | `/health/redis` | Redis connectivity check |
-| GET | `/metrics` | Prometheus metrics endpoint |
+| GET | `/metrics` | HTTP and event-pipeline Prometheus metrics |
 
 Full interactive documentation (Swagger UI) is available at `/docs` once the app is running.
 
@@ -208,7 +208,15 @@ Full interactive documentation (Swagger UI) is available at `/docs` once the app
 
 ## Benchmarks
 
-The `benchmarks/` directory contains scripts for load-testing the ingestion and detection pipeline. Run them against a live instance to evaluate throughput and detection latency under load.
+The `benchmarks/` directory contains reproducible live-instance workloads:
+
+- `benchmark_ingest.py` measures HTTP acceptance throughput and request latency.
+- `benchmark_pipeline.py` measures HTTP acceptance separately from background event processing completion by querying the configured benchmark database. Set `LIGHTHOUSE_BENCHMARK_DATABASE_URL` to report processing and outbox creation-to-dispatch latency; it does not measure WebSocket delivery or alert completion.
+- The pipeline benchmark counts retries from persisted event `processing_attempts` and outbox `attempt_count` (attempts beyond each first attempt). Its retry rate is total event-processing plus outbox-dispatch retries divided by all such persisted attempts. Its processing failure rate is failed completed event-processing attempts divided by completed processing attempts; active attempts are excluded. HTTP failures are reported separately and are not treated as retries.
+
+Set `LIGHTHOUSE_BENCHMARK_USERNAME`, `LIGHTHOUSE_BENCHMARK_PASSWORD`, and optionally `LIGHTHOUSE_BENCHMARK_URL`, `LIGHTHOUSE_BENCHMARK_EVENTS`, and `LIGHTHOUSE_BENCHMARK_CONCURRENCY` in the shell before running a benchmark. Benchmarks report measured samples only; no baseline or expected improvement is assumed.
+
+Prometheus scrapes API metrics at `/metrics` and the Celery worker's internal `/metrics` endpoint on port `8001`. The worker endpoint is container-network-only. Grafana provisions its Prometheus datasource and the **Lighthouse Event Pipeline** dashboard from `grafana/provisioning/` and `grafana/dashboards/` at startup. Pipeline metric labels use only bounded state or pipeline names and contain no user or event identifiers.
 
 ---
 

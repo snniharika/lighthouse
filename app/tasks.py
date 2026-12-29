@@ -18,6 +18,18 @@ from app.models.models import Alert
 from app.models.models import AlertSeverity
 from app.models.models import Event
 from app.models.models import OutboxMessage
+from app.pipeline_metrics import ELASTICSEARCH_INDEX_FAILURES
+from app.pipeline_metrics import EVENT_PROCESSING_DURATION
+from app.pipeline_metrics import EVENTS_DEAD_LETTERED
+from app.pipeline_metrics import EVENTS_FAILED
+from app.pipeline_metrics import EVENTS_PROCESSED
+from app.pipeline_metrics import OUTBOX_DISPATCH_DURATION
+from app.pipeline_metrics import OUTBOX_DISPATCH_FAILURES
+from app.pipeline_metrics import OUTBOX_DISPATCHED as OUTBOX_DISPATCHED_METRIC
+from app.pipeline_metrics import OUTBOX_DEAD_LETTERED as OUTBOX_DEAD_LETTERED_METRIC
+from app.pipeline_metrics import RECOVERY_OPERATIONS
+from app.pipeline_metrics import REDIS_PUBLICATION_FAILURES
+from app.pipeline_metrics import RETRY_ATTEMPTS
 from app.redis_client import get_redis
 from app.reliability import EVENT_DEAD_LETTER
 from app.reliability import EVENT_FAILED
@@ -122,8 +134,15 @@ def _claim_event_for_processing(event_id: int) -> str | None:
             if _is_after(event.processing_lease_until, now):
                 db.rollback()
                 return None
-            _record_expired_event_claim(db, event, now)
+            dead_lettered, retry_scheduled = _record_expired_event_claim(
+                db, event, now
+            )
             db.commit()
+            EVENTS_FAILED.inc()
+            if retry_scheduled:
+                RETRY_ATTEMPTS.labels(pipeline="event").inc()
+            if dead_lettered:
+                EVENTS_DEAD_LETTERED.inc()
             return None
 
         if _is_after(event.next_retry_at, now):
@@ -135,6 +154,7 @@ def _claim_event_for_processing(event_id: int) -> str | None:
             event.processing_token = None
             event.processing_lease_until = None
             db.commit()
+            EVENTS_DEAD_LETTERED.inc()
             return None
 
         token = str(uuid4())
@@ -155,7 +175,9 @@ def _claim_event_for_processing(event_id: int) -> str | None:
         db.close()
 
 
-def _record_expired_event_claim(db, event: Event, now: datetime) -> None:
+def _record_expired_event_claim(
+    db, event: Event, now: datetime
+) -> tuple[bool, bool]:
     error = "Processing lease expired before completion"
     event.processing_token = None
     event.processing_started_at = None
@@ -164,7 +186,7 @@ def _record_expired_event_claim(db, event: Event, now: datetime) -> None:
 
     if event.processing_attempts >= EVENT_MAX_ATTEMPTS:
         event.processing_status = EVENT_DEAD_LETTER
-        return
+        return True, False
 
     event.processing_status = EVENT_FAILED
     event.next_retry_at = now + timedelta(
@@ -181,6 +203,7 @@ def _record_expired_event_claim(db, event: Event, now: datetime) -> None:
         f"event:{event.id}:process:{event.processing_attempts}",
         available_at=event.next_retry_at,
     )
+    return False, True
 
 
 def _record_event_failure(event_id: int, token: str, error: Exception) -> None:
@@ -211,8 +234,12 @@ def _record_event_failure(event_id: int, token: str, error: Exception) -> None:
         ):
             event.processing_status = EVENT_DEAD_LETTER
             event.next_retry_at = None
+            dead_lettered = True
+            retry_scheduled = False
         else:
             event.processing_status = EVENT_FAILED
+            dead_lettered = False
+            retry_scheduled = True
             event.next_retry_at = now + timedelta(
                 seconds=retry_delay_seconds(
                     event.processing_attempts,
@@ -228,6 +255,11 @@ def _record_event_failure(event_id: int, token: str, error: Exception) -> None:
                 available_at=event.next_retry_at,
             )
         db.commit()
+        EVENTS_FAILED.inc()
+        if retry_scheduled:
+            RETRY_ATTEMPTS.labels(pipeline="event").inc()
+        if dead_lettered:
+            EVENTS_DEAD_LETTERED.inc()
     except Exception:
         db.rollback()
         raise
@@ -293,6 +325,8 @@ def process_event(event_id: int, queued_at: float | None = None):
         db.close()
 
     elapsed_ms = (time.perf_counter() - processing_start) * 1000
+    EVENTS_PROCESSED.inc()
+    EVENT_PROCESSING_DURATION.observe(elapsed_ms / 1000)
     queued_ms = (
         (time.time() - queued_at) * 1000 if queued_at is not None else None
     )
@@ -306,8 +340,9 @@ def process_event(event_id: int, queued_at: float | None = None):
 
 
 async def _publish_event_payload(payload: dict) -> None:
-    redis = get_redis(socket_timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS)
+    redis = None
     try:
+        redis = get_redis(socket_timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS)
         await asyncio.wait_for(
             redis.publish(
                 user_event_channel(payload["user_id"]),
@@ -315,13 +350,18 @@ async def _publish_event_payload(payload: dict) -> None:
             ),
             timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS,
         )
+    except Exception:
+        REDIS_PUBLICATION_FAILURES.inc()
+        raise
     finally:
-        await redis.aclose()
+        if redis is not None:
+            await redis.aclose()
 
 
 async def _publish_alert_payload(user_id: int, payload: dict) -> None:
-    redis = get_redis(socket_timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS)
+    redis = None
     try:
+        redis = get_redis(socket_timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS)
         await asyncio.wait_for(
             redis.publish(
                 user_alert_channel(user_id),
@@ -329,8 +369,12 @@ async def _publish_alert_payload(user_id: int, payload: dict) -> None:
             ),
             timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS,
         )
+    except Exception:
+        REDIS_PUBLICATION_FAILURES.inc()
+        raise
     finally:
-        await redis.aclose()
+        if redis is not None:
+            await redis.aclose()
 
 
 async def publish_alert(alert: Alert):
@@ -450,7 +494,11 @@ def _dispatch_outbox_claim(claim: dict) -> bool:
     if kind == PROCESS_EVENT:
         process_event.apply_async(args=[event_id], retry=False)
     elif kind == INDEX_EVENT:
-        index_event(event_id=event_id, event_data=payload)
+        try:
+            index_event(event_id=event_id, event_data=payload)
+        except Exception:
+            ELASTICSEARCH_INDEX_FAILURES.inc()
+            raise
     elif kind == PUBLISH_EVENT:
         asyncio.run(_publish_event_payload(payload))
     else:
@@ -458,7 +506,7 @@ def _dispatch_outbox_claim(claim: dict) -> bool:
     return True
 
 
-def _mark_outbox_dispatched(claim: dict) -> None:
+def _mark_outbox_dispatched(claim: dict) -> bool:
     db = SessionLocal()
     try:
         message = (
@@ -471,13 +519,15 @@ def _mark_outbox_dispatched(claim: dict) -> None:
             .with_for_update()
             .first()
         )
-        if message is not None:
+        marked = message is not None
+        if marked:
             message.status = OUTBOX_DISPATCHED
             message.dispatched_at = datetime.now(timezone.utc)
             message.lease_until = None
             message.claim_token = None
             message.last_error = None
         db.commit()
+        return marked
     except Exception:
         db.rollback()
         raise
@@ -503,14 +553,19 @@ def _mark_outbox_failed(claim: dict, error: Exception) -> None:
             db.rollback()
             return
 
+        message_kind = message.kind
         message.last_error = safe_error_message(error)
         message.lease_until = None
         message.claim_token = None
+        retry_scheduled = False
+        outbox_dead_lettered = False
+        event_dead_lettered = False
         if (
             not is_retryable_error(error)
             or message.attempt_count >= OUTBOX_MAX_ATTEMPTS
         ):
             message.status = OUTBOX_DEAD_LETTER
+            outbox_dead_lettered = True
             if message.kind == PROCESS_EVENT:
                 event = (
                     db.query(Event)
@@ -525,8 +580,10 @@ def _mark_outbox_failed(claim: dict, error: Exception) -> None:
                     event.processing_status = EVENT_DEAD_LETTER
                     event.next_retry_at = None
                     event.last_processing_error = message.last_error
+                    event_dead_lettered = True
         else:
             message.status = OUTBOX_PENDING
+            retry_scheduled = True
             message.available_at = now + timedelta(
                 seconds=retry_delay_seconds(
                     message.attempt_count,
@@ -535,6 +592,13 @@ def _mark_outbox_failed(claim: dict, error: Exception) -> None:
                 )
             )
         db.commit()
+        OUTBOX_DISPATCH_FAILURES.inc()
+        if retry_scheduled:
+            RETRY_ATTEMPTS.labels(pipeline="outbox").inc()
+        if outbox_dead_lettered:
+            OUTBOX_DEAD_LETTERED_METRIC.inc()
+        if event_dead_lettered:
+            EVENTS_DEAD_LETTERED.inc()
     except Exception:
         db.rollback()
         raise
@@ -548,10 +612,15 @@ def dispatch_outbox(limit: int = OUTBOX_BATCH_SIZE) -> int:
     dispatched = 0
     for claim in claims:
         try:
+            dispatch_started = time.perf_counter()
             if not _dispatch_outbox_claim(claim):
                 continue
-            _mark_outbox_dispatched(claim)
-            dispatched += 1
+            if _mark_outbox_dispatched(claim):
+                OUTBOX_DISPATCHED_METRIC.inc()
+                OUTBOX_DISPATCH_DURATION.observe(
+                    time.perf_counter() - dispatch_started
+                )
+                dispatched += 1
         except Exception as exc:
             logger.error(
                 "Outbox dispatch failed message_id=%s kind=%s error=%s",
@@ -566,6 +635,9 @@ def dispatch_outbox(limit: int = OUTBOX_BATCH_SIZE) -> int:
 def _recover_stale_outbox(now: datetime) -> int:
     db = SessionLocal()
     recovered = 0
+    retried = 0
+    dead_lettered = 0
+    event_dead_lettered = 0
     try:
         messages = (
             db.query(OutboxMessage)
@@ -585,6 +657,7 @@ def _recover_stale_outbox(now: datetime) -> int:
             message.claim_token = None
             if message.attempt_count >= OUTBOX_MAX_ATTEMPTS:
                 message.status = OUTBOX_DEAD_LETTER
+                dead_lettered += 1
                 if message.kind == PROCESS_EVENT:
                     event = (
                         db.query(Event)
@@ -599,8 +672,10 @@ def _recover_stale_outbox(now: datetime) -> int:
                         event.processing_status = EVENT_DEAD_LETTER
                         event.next_retry_at = None
                         event.last_processing_error = message.last_error
+                        event_dead_lettered += 1
             else:
                 message.status = OUTBOX_PENDING
+                retried += 1
                 message.available_at = now + timedelta(
                     seconds=retry_delay_seconds(
                         message.attempt_count,
@@ -609,6 +684,11 @@ def _recover_stale_outbox(now: datetime) -> int:
                     )
                 )
         db.commit()
+        RECOVERY_OPERATIONS.labels(resource="outbox").inc(recovered)
+        OUTBOX_DISPATCH_FAILURES.inc(recovered)
+        RETRY_ATTEMPTS.labels(pipeline="outbox").inc(retried)
+        OUTBOX_DEAD_LETTERED_METRIC.inc(dead_lettered)
+        EVENTS_DEAD_LETTERED.inc(event_dead_lettered)
         return recovered
     except Exception:
         db.rollback()
@@ -620,6 +700,8 @@ def _recover_stale_outbox(now: datetime) -> int:
 def _recover_stale_events(now: datetime) -> int:
     db = SessionLocal()
     recovered = 0
+    retried = 0
+    dead_lettered = 0
     try:
         events = (
             db.query(Event)
@@ -633,9 +715,17 @@ def _recover_stale_events(now: datetime) -> int:
             .all()
         )
         for event in events:
-            _record_expired_event_claim(db, event, now)
+            was_dead_lettered, was_retried = _record_expired_event_claim(
+                db, event, now
+            )
             recovered += 1
+            dead_lettered += int(was_dead_lettered)
+            retried += int(was_retried)
         db.commit()
+        RECOVERY_OPERATIONS.labels(resource="event").inc(recovered)
+        EVENTS_FAILED.inc(recovered)
+        RETRY_ATTEMPTS.labels(pipeline="event").inc(retried)
+        EVENTS_DEAD_LETTERED.inc(dead_lettered)
         return recovered
     except Exception:
         db.rollback()
@@ -693,11 +783,16 @@ def generate_alert_summary():
 
 
 async def publish_alert_summary(user_id: int, summary: dict):
-    redis = get_redis()
+    redis = None
     try:
+        redis = get_redis(socket_timeout=OUTBOX_NETWORK_TIMEOUT_SECONDS)
         await redis.publish(
             user_alert_summary_channel(user_id),
             json.dumps(summary),
         )
+    except Exception:
+        REDIS_PUBLICATION_FAILURES.inc()
+        raise
     finally:
-        await redis.aclose()
+        if redis is not None:
+            await redis.aclose()

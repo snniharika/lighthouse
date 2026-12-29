@@ -28,3 +28,4 @@ flower==2.0.1
 elasticsearch==8.12.0
 
 prometheus-fastapi-instrumentator==7.1.0
+prometheus-client==0.25.0

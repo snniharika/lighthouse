@@ -17,6 +17,7 @@ from app.dependencies import get_db
 from app.dependencies import get_current_user
 from app.schemas.schemas import EventCreate
 from app.schemas.schemas import EventResponse
+from app.pipeline_metrics import EVENTS_ACCEPTED
 
 router = APIRouter(
     prefix="/events",
@@ -44,6 +45,7 @@ async def ingest_event(
         message=event_data.message,
         user_id=current_user.id,
     )
+    EVENTS_ACCEPTED.inc()
     return event
 
 

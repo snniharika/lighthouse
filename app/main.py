@@ -8,6 +8,7 @@ from app.routers import alerts
 from slowapi.middleware import SlowAPIMiddleware
 from app.rate_limit import limiter
 from prometheus_fastapi_instrumentator import Instrumentator
+from app.pipeline_metrics import register_api_metrics
 
 app = FastAPI(
     title="Lighthouse API"
@@ -24,6 +25,8 @@ app.include_router(events_router)
 app.include_router(websocket_router)
 app.include_router(health_router)
 app.include_router(alerts.router)
+
+register_api_metrics()
 
 @app.on_event("startup")
 def startup_event():
