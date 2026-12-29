@@ -12,11 +12,12 @@ from app.detection.rules import run_all_rules
 
 from app.redis_client import get_redis
 
-from app.constants import ALERT_CHANNEL
-from app.constants import ALERT_SUMMARY_CHANNEL
+from app.constants import user_alert_channel
+from app.constants import user_alert_summary_channel
 
 from datetime import datetime
 from datetime import timedelta
+from datetime import timezone
 
 import asyncio
 import json
@@ -92,11 +93,14 @@ def process_event(
 async def publish_alert(
     alert: Alert,
 ):
+    if alert.user_id is None:
+        return
+
     redis = get_redis()
 
     try:
         await redis.publish(
-            ALERT_CHANNEL,
+            user_alert_channel(alert.user_id),
             json.dumps(
                 {
                     "id": alert.id,
@@ -122,59 +126,61 @@ def generate_alert_summary():
     db = SessionLocal()
 
     try:
-
-        five_minutes_ago = (
-            datetime.utcnow()
-            - timedelta(minutes=5)
-        )
+        now = datetime.now(timezone.utc)
+        five_minutes_ago = now - timedelta(minutes=5)
 
         recent_alerts = (
             db.query(Alert)
             .filter(
-                Alert.created_at >= five_minutes_ago
+                Alert.created_at >= five_minutes_ago,
+                Alert.user_id.isnot(None),
             )
             .all()
         )
 
-        summary = {
-            "total_alerts": len(recent_alerts),
-            "high": 0,
-            "critical": 0,
-            "generated_at": (
-                datetime.utcnow()
-                .isoformat()
-            ),
-        }
+        summaries: dict[int, dict] = {}
+        generated_at = now.isoformat()
 
         for alert in recent_alerts:
+            summary = summaries.setdefault(
+                alert.user_id,
+                {
+                    "total_alerts": 0,
+                    "high": 0,
+                    "critical": 0,
+                    "generated_at": generated_at,
+                },
+            )
+            summary["total_alerts"] += 1
 
             if alert.severity.value == "HIGH":
                 summary["high"] += 1
-
             elif alert.severity.value == "CRITICAL":
                 summary["critical"] += 1
 
-        asyncio.run(
-            publish_alert_summary(
-                summary
+        for user_id, summary in summaries.items():
+            asyncio.run(
+                publish_alert_summary(
+                    user_id,
+                    summary,
+                )
             )
-        )
 
-        return summary
+        return summaries
 
     finally:
         db.close()
 
 
 async def publish_alert_summary(
+    user_id: int,
     summary: dict,
 ):
     redis = get_redis()
 
     try:
-
         await redis.publish(
-            ALERT_SUMMARY_CHANNEL,
+            user_alert_summary_channel(user_id),
             json.dumps(summary),
         )
 

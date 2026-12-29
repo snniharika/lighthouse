@@ -5,7 +5,6 @@ from app.models.models import AlertSeverity
 from app.models.models import AlertType
 
 from app.redis_client import get_redis
-from app.constants import ALERT_CHANNEL
 
 import json
 

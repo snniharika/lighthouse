@@ -37,7 +37,10 @@ async def main():
 
         token = await login(client)
 
-        async with websockets.connect(WS_URL) as websocket:
+        async with websockets.connect(
+            WS_URL,
+            additional_headers={"Authorization": f"Bearer {token}"},
+        ) as websocket:
 
             for i in range(ITERATIONS):
 

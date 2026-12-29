@@ -18,7 +18,7 @@ from app.dependencies import get_db
 from app.dependencies import get_current_user
 from app.schemas.schemas import EventCreate
 from app.schemas.schemas import EventResponse
-from app.constants import EVENT_CHANNEL
+from app.constants import user_event_channel
 from app.tasks import process_event
 
 import json
@@ -54,22 +54,22 @@ async def ingest_event(
     process_event.delay(event.id,queued_at)
     redis = get_redis()
 
-
-    await redis.publish(
-        EVENT_CHANNEL,
-        json.dumps(
-            {
-                "id": event.id,
-                "source": event.source,
-                "severity": event.severity,
-                "message": event.message,
-                "timestamp": event.timestamp.isoformat(),
-                "user_id": event.user_id,
-            }
-        ),
-    )
-
-    await redis.aclose()
+    try:
+        await redis.publish(
+            user_event_channel(event.user_id),
+            json.dumps(
+                {
+                    "id": event.id,
+                    "source": event.source,
+                    "severity": event.severity,
+                    "message": event.message,
+                    "timestamp": event.timestamp.isoformat(),
+                    "user_id": event.user_id,
+                }
+            ),
+        )
+    finally:
+        await redis.aclose()
 
     return event
 
