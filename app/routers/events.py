@@ -6,8 +6,8 @@ from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import Request
 from fastapi import status
+from app.rate_limit import EVENT_INGEST_RATE_LIMIT_PER_MINUTE
 from app.rate_limit import limiter
-import time
 from sqlalchemy.orm import Session
 
 from datetime import datetime
@@ -18,11 +18,7 @@ from app.dependencies import get_db
 from app.dependencies import get_current_user
 from app.schemas.schemas import EventCreate
 from app.schemas.schemas import EventResponse
-from app.constants import EVENT_CHANNEL
-from app.tasks import process_event
-
-import json
-from app.redis_client import get_redis
+from app.pipeline_metrics import EVENTS_ACCEPTED
 
 router = APIRouter(
     prefix="/events",
@@ -34,7 +30,7 @@ router = APIRouter(
     response_model=EventResponse,
     status_code=status.HTTP_202_ACCEPTED,
 )
-@limiter.limit("100000/minute")
+@limiter.limit(f"{EVENT_INGEST_RATE_LIMIT_PER_MINUTE}/minute")
 async def ingest_event(
     request: Request,
     event_data: EventCreate,
@@ -50,27 +46,7 @@ async def ingest_event(
         message=event_data.message,
         user_id=current_user.id,
     )
-    queued_at = time.time()
-    process_event.delay(event.id,queued_at)
-    redis = get_redis()
-
-
-    await redis.publish(
-        EVENT_CHANNEL,
-        json.dumps(
-            {
-                "id": event.id,
-                "source": event.source,
-                "severity": event.severity,
-                "message": event.message,
-                "timestamp": event.timestamp.isoformat(),
-                "user_id": event.user_id,
-            }
-        ),
-    )
-
-    await redis.aclose()
-
+    EVENTS_ACCEPTED.inc()
     return event
 
 
@@ -123,6 +99,7 @@ def search_event_logs(
     ),
 ):
     results = search_events(
+        user_id=current_user.id,
         query=q,
         severity=severity,
         limit=limit,
@@ -145,18 +122,13 @@ def get_event(
     event = get_event_by_id(
         db,
         event_id,
+        user_id=current_user.id,
     )
 
     if not event:
         raise HTTPException(
             status_code=404,
             detail="Event not found",
-        )
-
-    if event.user_id != current_user.id:
-        raise HTTPException(
-            status_code=403,   #Logged in but forbidden (ex: when tok valid but trying to access other's events)
-            detail="Access denied",
         )
 
     return event

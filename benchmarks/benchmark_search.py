@@ -1,80 +1,90 @@
+import argparse
+import os
+import statistics
 import time
-import requests
+from urllib.parse import urlparse
 
-BASE_URL = "http://localhost:8000"
-
-USERNAME = "benchmarku"
-PASSWORD = "benchmark"
-
-ITERATIONS = 100
+import httpx
 
 
-def login():
+DEFAULT_BASE_URL = os.getenv(
+    "LIGHTHOUSE_BENCHMARK_URL",
+    "http://localhost:8000",
+)
 
-    response = requests.post(
-        f"{BASE_URL}/auth/login",
-        data={
-            "username": USERNAME,
-            "password": PASSWORD,
-        },
+
+def positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be greater than zero")
+    return parsed
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Compare authenticated PostgreSQL and Elasticsearch search latency."
     )
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument(
+        "--iterations",
+        type=positive_int,
+        default=os.getenv("LIGHTHOUSE_SEARCH_BENCHMARK_ITERATIONS", "100"),
+    )
+    args = parser.parse_args()
+    parsed_url = urlparse(args.base_url)
+    if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+        parser.error("--base-url must be an absolute http:// or https:// URL")
+    return args
 
-    response.raise_for_status()
 
-    return response.json()["access_token"]
-
-
-def benchmark(url, headers):
-
-    total = 0
-
-    for _ in range(ITERATIONS):
-
-        start = time.perf_counter()
-
-        response = requests.get(
-            url,
-            headers=headers,
-        )
-
+def average_latency(client, endpoint: str, headers: dict, iterations: int) -> float:
+    samples = []
+    for _ in range(iterations):
+        started = time.perf_counter()
+        response = client.get(endpoint, headers=headers)
         response.raise_for_status()
-
-        total += time.perf_counter() - start
-
-    return (total / ITERATIONS) * 1000
+        samples.append((time.perf_counter() - started) * 1000)
+    return statistics.fmean(samples)
 
 
 def main():
+    args = parse_args()
+    username = os.getenv("LIGHTHOUSE_BENCHMARK_USERNAME")
+    password = os.getenv("LIGHTHOUSE_BENCHMARK_PASSWORD")
+    if not username or not password:
+        raise SystemExit(
+            "Set LIGHTHOUSE_BENCHMARK_USERNAME and "
+            "LIGHTHOUSE_BENCHMARK_PASSWORD in the environment."
+        )
 
-    token = login()
+    with httpx.Client(base_url=args.base_url, timeout=30) as client:
+        login_response = client.post(
+            "/auth/login",
+            data={"username": username, "password": password},
+        )
+        login_response.raise_for_status()
+        token = login_response.json()["access_token"]
+        headers = {"Authorization": f"Bearer {token}"}
 
-    headers = {
-        "Authorization": f"Bearer {token}"
-    }
+        postgres_latency = average_latency(
+            client,
+            "/events?severity=HIGH&limit=20",
+            headers,
+            args.iterations,
+        )
+        elastic_latency = average_latency(
+            client,
+            "/events/search?severity=HIGH&limit=20",
+            headers,
+            args.iterations,
+        )
 
-    postgres_latency = benchmark(
-        f"{BASE_URL}/events?severity=HIGH",
-        headers,
-    )
-
-    elastic_latency = benchmark(
-        f"{BASE_URL}/events/search?severity=HIGH",
-        headers,
-    )
-
-    print()
-
-    print("=" * 60)
-
-    print(
-        f"Average PostgreSQL search latency    : {postgres_latency:.2f} ms"
-    )
-
-    print(
-        f"Average Elasticsearch search latency : {elastic_latency:.2f} ms"
-    )
-
-    print("=" * 60)
+    print(f"Iterations per endpoint: {args.iterations}")
+    print(f"Average PostgreSQL event-list latency: {postgres_latency:.2f} ms")
+    print(f"Average Elasticsearch search latency: {elastic_latency:.2f} ms")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,63 @@
+# Environment files and local secrets
+.env
+**/.env
+.env.*
+**/.env.*
+*.pem
+**/*.pem
+*.key
+**/*.key
+*.p12
+**/*.p12
+*.pfx
+**/*.pfx
+*.jks
+**/*.jks
+.secrets
+**/.secrets
+secrets/
+**/secrets/
+
+# Git metadata
+.git
+.gitignore
+.gitattributes
+
+# Python virtual environments and caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local databases and logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.log.*
+logs/
+
+# Celery runtime files
+celerybeat-schedule
+celerybeat-schedule.*
+
+# IDE and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Non-runtime repository artifacts
+benchmarks/
+*.png
+app/docs/
+README.md
+LICENSE
+docker-compose*.yml
+prometheus.yml
+Dockerfile
+.dockerignore

@@ -29,7 +29,10 @@ def list_alerts(
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return get_alerts(db)
+    return get_alerts(
+        db,
+        user_id=current_user.id,
+    )
 
 
 @router.get(
@@ -40,7 +43,10 @@ def alert_stats(
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    return get_alert_stats(db)
+    return get_alert_stats(
+        db,
+        user_id=current_user.id,
+    )
 
 
 @router.get(
@@ -55,6 +61,7 @@ def get_alert(
     alert = get_alert_by_id(
         db,
         alert_id,
+        user_id=current_user.id,
     )
 
     if not alert:
@@ -78,6 +85,7 @@ def mark_resolved(
     alert = get_alert_by_id(
         db,
         alert_id,
+        user_id=current_user.id,
     )
 
     if not alert:
@@ -89,4 +97,5 @@ def mark_resolved(
     return resolve_alert(
         db,
         alert,
+        user_id=current_user.id,
     )

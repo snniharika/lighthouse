@@ -1,136 +1,374 @@
-# Architecture
+# Lighthouse architecture
 
-## Overview
+## 1. System overview
 
-Lighthouse is a security monitoring platform built with FastAPI and PostgreSQL.
+Lighthouse accepts security events for authenticated users, stores them in
+PostgreSQL, evaluates detection rules asynchronously, and creates alerts for
+matching activity. Elasticsearch is a searchable projection of events.
+Prometheus and Grafana monitor service and pipeline operation.
 
-Users can register, log in and ingest security events. Events are stored in PostgreSQL and support filtering by severity, source and time range. Also provides real-time event streaming using Redis Pub/Sub and WebSockets.
+The database is the source of truth for users, events, alerts, event-processing
+state, outbox-delivery state, and redrive audit records. Celery and Redis
+transport work between services; Redis Pub/Sub provides live, ephemeral
+notifications, not durable storage.
 
-Incoming events are processed asynchronously by Celery workers, where detection rules identify suspicious activity patterns such as brute force attacks, suspicious authentication behaviour and API abuse. When a rule is triggered, an alert is generated and stored in PostgreSQL. Celery Beat handles scheduled background tasks, while Flower monitors worker activity.
+```mermaid
+flowchart LR
+    U[Authenticated API client] --> API[FastAPI]
+    API -->|event + PROCESS_EVENT + PUBLISH_EVENT| PG[(PostgreSQL)]
+    BEAT[Celery Beat] -->|dispatch every second| DISP[Outbox dispatcher]
+    PG --> DISP
+    DISP -->|PROCESS_EVENT task| BROKER[(Redis / Celery broker)]
+    BROKER --> WORKER[Celery worker]
+    WORKER -->|claim, detect, alert, follow-on outbox| PG
+    DISP -->|INDEX_EVENT| ES[(Elasticsearch)]
+    DISP -->|PUBLISH_EVENT / PUBLISH_ALERT| PUBSUB[(Redis Pub/Sub)]
+    PUBSUB --> WS[Authenticated user WebSockets]
+    DISP -->|every 30 seconds| RECOVERY[Stale-lease recovery]
+    RECOVERY --> PG
+    ES --> SEARCH[User-scoped event search]
+    PROM[Prometheus] -->|API and worker metrics| API
+    PROM --> WORKER
+    GRAF[Grafana] --> PROM
+```
 
-For efficient log search and analytics, processed events are indexed into Elasticsearch and visualized through Kibana dashboards.
+The diagram omits the separate five-minute alert-summary task, which groups
+recent alerts by user and publishes summaries directly to user-specific Redis
+channels.
 
-The platform also includes an observability layer. FastAPI exposes runtime metrics through the /metrics endpoint, Prometheus collects these metrics, Grafana visualizes them through dashboards for monitoring application health and performance.
+## 2. Component responsibilities
 
-## Tech Stack
+| Component | Responsibility |
+|---|---|
+| FastAPI routers | Authentication, validated HTTP requests, event and alert APIs, readiness, WebSockets, admin operations, metrics |
+| SQLAlchemy / PostgreSQL | Transactional records, ownership constraints, event/outbox state, leases, and redrive audit |
+| Celery Beat | Schedules outbox dispatch every second, recovery every 30 seconds, and alert summaries every five minutes |
+| Outbox dispatcher | Claims pending side effects, queues `PROCESS_EVENT`, indexes events, publishes user-specific Redis messages, records retry/completion |
+| Celery worker | Claims events, runs detection rules, commits alerts and follow-on outbox work, updates processing state |
+| Redis | Celery broker/result backend and ephemeral Pub/Sub transport |
+| Elasticsearch / Kibana | Event search projection and interactive exploration; not the source of truth |
+| Prometheus / Grafana | HTTP, worker, pipeline, backlog, retry, and failure observability |
+| Flower | Celery task/worker monitoring UI |
 
-- FastAPI
-- PostgreSQL
-- SQLAlchemy
-- Alembic
-- Redis
-- Celery
-- Celery Beat
-- Flower
-- WebSockets
-- Elasticsearch
-- Kibana
-- Prometheus
-- Grafana
-- JWT Authentication
-- Docker Compose
+## 3. Authentication and JWT validation
 
-## Current Flow
+Registration creates a user with a bcrypt-hashed password. Login accepts
+OAuth2 password-form fields and returns an access JWT. HTTP authentication
+uses the `Authorization: Bearer` header. The existing
+`verify_access_token()` implementation verifies the configured signing
+algorithm, required expiration/issued-at/subject claims, access-token type,
+time validity, and subject shape. The request dependency then loads the user
+from PostgreSQL; a deleted account cannot continue using an otherwise valid
+token.
 
-A user registers and logs in to receive a JWT token. Authenticated users can create events through the ingestion endpoint. Events are stored in PostgreSQL and linked to the user who created them. Users can retrieve only their own events and apply filtering and pagination when querying event data.
+Both WebSocket paths (`/ws/stream` and `/ws/alerts`) read the bearer token from
+the Authorization header. They verify the token and confirm the current user
+in a short-lived database session, closing that session before accepting the
+socket or subscribing to Redis. Missing, invalid, expired, malformed, or
+deleted-user credentials are rejected before acceptance and subscription.
+Tokens in query parameters are not supported.
 
-The platform supports real-time event streaming. When a new event is ingested, it is first stored in PostgreSQL and then published to a Redis Pub/Sub channel. Connected WebSocket clients subscribe to this channel and receive newly created events immediately without requiring page refreshes.
+## 4. Tenant isolation
 
-After an event is stored, a Celery task is queued. The API immediately returns a response while a Celery worker processes the event in the background.
+- Event list and detail queries use the authenticated user's ID. Detail lookup
+  includes both event ID and owner ID and returns the same 404 for another
+  user's event as for a nonexistent event.
+- Elasticsearch searches include a `user_id` filter from the authenticated
+  principal; a request parameter cannot choose another tenant.
+- Alert list, statistics, lookup, and resolution use the authenticated user's
+  ID. Legacy alerts with no owner are not exposed as a user's alerts.
+- Detection rules scope their event history and generated alerts to the event
+  owner. New alerts store `Alert.user_id`.
+- Event and alert payloads are published on user-specific Redis channels.
+  WebSocket subscriptions derive their channel from the authenticated user,
+  never from client-supplied tenant identifiers.
+- Alert-summary notifications are grouped by non-null alert owner and
+  published on that owner's summary channel.
 
-The Celery worker retrieves the event from PostgreSQL and executes the detection engine. Detection rules analyze the event and determine whether suspicious behaviour is present. If a rule is triggered, an alert record is created and stored in PostgreSQL. After processing is complete, the event is indexed into Elasticsearch. PostgreSQL remains the primary database while Elasticsearch stores a searchable copy of events. A dedicated search endpoint queries Elasticsearch for full-text search and filtering, and Kibana visualizes indexed event data through dashboards showing event trends, severity distribution, and event sources. Alert information can then be retrieved through alert management APIs and alert statistics endpoints.
+There are no global event or alert WebSocket subscriptions.
 
-Alert notifications are published through Redis so that monitoring systems and future dashboard components can receive alerts in real time.
+## 5. Event ingestion and PostgreSQL persistence
 
-Celery Beat runs scheduled background tasks independently of the API. A periodic task generates alert summaries at fixed intervals for monitoring and reporting.
+`POST /events/ingest` requires an authenticated user and validates the payload
+against the event request schema. The API inserts the event with
+`PENDING` processing state, then inserts its `PROCESS_EVENT` and
+`PUBLISH_EVENT` outbox rows in the same PostgreSQL transaction. The transaction
+commits before the API returns `202 Accepted`. The API does not directly
+publish the event to Redis or enqueue the processing task.
 
-FastAPI also exposes runtime metrics through the `/metrics` endpoint. Prometheus periodically scrapes these metrics and stores them as time-series data. Grafana queries Prometheus and displays dashboards that monitor request traffic, request latency, CPU usage, memory usage, and Python runtime metrics. Monitoring pipeline operates independently of security event processing pipeline.
+The event record contains its owner, source, severity, message, event timestamp,
+processing status, retry counters, next retry time, processing token/lease,
+processed timestamp, and last sanitized processing error. Foreign keys and
+constraints protect ownership and allowed processing states. Event reads and
+searches remain user-scoped.
 
-## Database Design
+## 6. Transactional outbox architecture
 
-The application currently contains two main tables:
+`outbox_messages` records durable intents keyed by unique deduplication keys.
+The initial transaction creates:
 
-### Users
+- `PROCESS_EVENT` to enqueue event processing through Celery.
+- `PUBLISH_EVENT` to publish the accepted event to its owner's event channel.
 
-Stores account information and hashed passwords.
+When processing succeeds, the worker commits its state change and alert
+creation together with:
 
-### Events
+- `INDEX_EVENT` for the Elasticsearch projection.
+- One `PUBLISH_ALERT` per newly created user-owned alert.
 
-Stores event source, severity, message, timestamp, and the user who created the event.
+The outbox makes the intent to dispatch these operations durable. It does not
+make the external systems part of the PostgreSQL transaction and does not
+confirm that a WebSocket client received a message.
 
-Each user can own multiple events.
+## 7. Celery dispatch and processing
 
-### Alerts
+Celery Beat schedules `dispatch_outbox` every second. The dispatcher claims
+available `PENDING` rows in ordered batches using PostgreSQL
+`FOR UPDATE SKIP LOCKED`, increments the attempt count, assigns a random claim
+token, marks the row `PROCESSING`, and sets a lease. Independent side effects
+are dispatched concurrently up to the configured bound. Before performing an
+external operation, the dispatcher renews and validates the claim lease.
 
-Stores generated security alerts including alert type, severity, source identifier, description, creation time, and resolution status.
+For `PROCESS_EVENT`, the dispatcher submits `process_event` to the Celery
+broker; successful broker submission is the point at which that outbox row is
+marked `DISPATCHED`. The event itself is not marked processed until a worker
+claims it and completes the event transaction. This distinction matters:
+outbox dispatch completion is not proof of task completion.
 
-Alerts are generated automatically by the threat detection engine when suspicious activity patterns are detected.
+The worker claims the event under a PostgreSQL row lock. It sets
+`PROCESSING`, increments per-claim and cumulative attempt counts, and records
+a processing token and lease before running rules. A duplicate task that finds
+an active claim, a completed event, or a dead-lettered event does not repeat
+the processing.
 
-## Real-Time Event Streaming
+## 8. Separate state machines and transitions
 
-Redis is used as a lightweight message broker for real-time communication. Whenever an event is created, the API publishes the event to a Redis Pub/Sub channel.
+Event-processing state and outbox-delivery state are independent:
 
-The WebSocket endpoint subscribes to this channel and forwards incoming events to connected clients, so that dashboards and monitoring interfaces to receive new events instantly instead of relying on polling.
+| State machine | States | Meaning |
+|---|---|---|
+| Event | `PENDING`, `PROCESSING`, `PROCESSED`, `FAILED`, `DEAD_LETTER` | Detection and event transaction lifecycle |
+| Outbox message | `PENDING`, `PROCESSING`, `DISPATCHED`, `DEAD_LETTER` | Intent-to-side-effect dispatch lifecycle |
 
-A separate Redis channel is also used for alert notifications. When a Celery worker generates an alert after executing detection rules, the alert information is published to the alerts channel. This allows to receive newly generated alerts in real time.
+Typical event progression:
 
-Redis is also used as the Celery message broker. API places background tasks onto Redis queues and Celery workers work on those tasks asynchronously.
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> PROCESSING: worker claims
+    PROCESSING --> PROCESSED: rules and transaction succeed
+    PROCESSING --> FAILED: retryable failure / attempts remain
+    FAILED --> PROCESSING: retry becomes available
+    PROCESSING --> DEAD_LETTER: permanent failure / attempts exhausted
+    FAILED --> DEAD_LETTER: attempts exhausted
+```
 
-A health endpoint is added to verify Redis connectivity and ensure messaging layer is working.
+Typical outbox progression:
 
-## Search and Visualization
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> PROCESSING: dispatcher claims
+    PROCESSING --> DISPATCHED: queue submission or side effect succeeds
+    PROCESSING --> PENDING: retryable failure / attempts remain
+    PROCESSING --> DEAD_LETTER: permanent failure / attempts exhausted
+    PROCESSING --> PENDING: expired lease / attempts remain
+    PROCESSING --> DEAD_LETTER: expired lease / attempts exhausted
+```
 
-Elasticsearch is used as a search engine for event data. Instead of performing full-text searches directly on PostgreSQL, processed events are indexed into Elasticsearch by Celery workers after detection rules have finished executing.
+Event rules run inside the worker's database transaction. Successful rule
+matches create alerts owned by the event user; the event becomes `PROCESSED`
+and its indexing/alert-publication outbox rows commit atomically with those
+alerts. Existing detection behavior is idempotent and only newly created
+alerts are returned for publication.
 
-The application exposes a dedicated search endpoint that queries Elasticsearch and supports searching event messages along with filtering by severity.
+## 9. Elasticsearch indexing and search
 
-Kibana is connected to Elasticsearch to visualize indexed event data through dashboards showing event volume over time, severity distribution and event sources.
+The outbox dispatcher loads the event from PostgreSQL and indexes it in
+Elasticsearch using the stable event ID as the document ID. Repeating an
+index operation targets the same document rather than creating another
+document. PostgreSQL remains canonical; Elasticsearch can be unavailable or
+temporarily stale while an outbox item is pending or retrying.
 
-## Application Monitoring
+`GET /events/search` queries the Elasticsearch projection and includes the
+authenticated user's ID in the search filter. Search results therefore do not
+cross tenant boundaries, but only indexed events are searchable.
 
-Prometheus is used to monitor the Lighthouse application itself rather than security events. The FastAPI application exposes runtime metrics through the `/metrics` endpoint, including HTTP request statistics, request latency, CPU usage, memory usage, and Python runtime information.
+## 10. Redis Pub/Sub and WebSocket delivery
 
-Prometheus periodically collects these metrics and stores them as time-series data. Grafana connects to Prometheus and visualizes the collected metrics through dashboards. These dashboards provide an overview of application health and performance while the platform is running.
+`PUBLISH_EVENT` and `PUBLISH_ALERT` outbox operations publish JSON payloads to
+user-specific Redis channels. The alert publisher uses `alert.user_id`; event
+publication uses the event owner ID. Redis clients are closed after each
+publication. The WebSocket handler authenticates first, then subscribes to
+only that user's channel. Pub/Sub subscription, listener tasks, WebSocket
+connections, and Redis clients are closed/cancelled on disconnects and
+exceptions.
 
-The monitoring stack is kept separate from the security monitoring pipeline. Elasticsearch and Kibana are responsible for searching and visualizing security events, while Prometheus and Grafana focus on monitoring the application's operational behaviour.
+Redis Pub/Sub is ephemeral: it has no message history, durable subscriber
+acknowledgement, or replay for disconnected clients. The outbox retries a
+failed publication attempt, and a crash after a successful publish but before
+the outbox completion is committed can result in a duplicate publication.
+Consumers that need deduplication can use the stable IDs in event/alert
+payloads. This is not exactly-once delivery.
 
-## Security
+Every five minutes, a separate Celery Beat task queries recent non-null-owned
+alerts, groups counts by user, and publishes each summary on a user-specific
+summary channel. This summary task publishes directly to Redis rather than
+through the transactional outbox; it is a periodic operational summary, not a
+durable alert-delivery mechanism.
 
-Passwords are hashed using bcrypt before storage.
-JWT authentication is used for protected endpoints.
-Rate limiting is enabled on login and event ingestion endpoints to reduce abuse.
-Threat detection rules add an additional layer of security monitoring by automatically identifies suspicious behaviour patterns and generates alerts for investigation.
+## 11. Retries, leases, and recovery
 
-## Design Decisions
+Retryable event failures set the event to `FAILED`, persist a sanitized error
+and next-retry time, and add another `PROCESS_EVENT` outbox row. Exponential
+backoff is bounded by the event retry configuration. Non-retryable failures or
+exhausted attempts move the event to `DEAD_LETTER`.
 
-* I chose PostgreSQL because it is widely used in production systems and works well with SQLAlchemy.
+Outbox failures use their own maximum attempts and bounded exponential
+backoff. A retryable failure returns the message to `PENDING`; permanent
+failures or exhausted attempts move it to `DEAD_LETTER`. Error text is
+sanitized before persistence/logging.
 
-* I used SQLAlchemy ORM instead of raw SQL to keep database operations easier to maintain and less error possibility.
+Event and outbox claims use PostgreSQL leases and tokens so stale owners cannot
+complete another worker's claim. Celery Beat runs pipeline recovery every 30
+seconds. Recovery finds expired `PROCESSING` leases, clears stale claims, and
+either makes the work retryable or dead-letters it when attempts are exhausted.
+The worker prefetch multiplier is one. Compose gives workers a five-minute
+graceful-stop period; recovery is the fallback after an unclean exit.
 
-* JWT authentication because it allows stateless authentication and works well for APIs.
+The outbox records successful `PROCESS_EVENT` broker submission as
+`DISPATCHED`, not worker completion. Celery's default early acknowledgement
+allows a worker to acknowledge a task before task execution. A worker crash
+after acknowledgement but before `_claim_event_for_processing()` can therefore
+lose the task while its event remains `PENDING` and the outbox message remains
+`DISPATCHED`. The ordinary stale-event recovery cannot see it because the event
+never acquired a processing lease.
 
-* Events are linked to users through foreign key so that users can only access their own data.
+A separate bounded reconciliation task runs every 60 seconds. It finds at most
+`RECOVERY_BATCH_SIZE` events which are still `PENDING`, have no processing
+token/lease or future retry time, and have a `DISPATCHED` `PROCESS_EVENT`
+outbox row whose dispatch timestamp is older than
+`PROCESS_EVENT_RECONCILIATION_GRACE_SECONDS` (default 600 seconds). The grace
+period lets normal Celery queueing proceed; operators can adjust it for their
+workload.
 
-* Basic rate limiting was added to login and event ingestion endpoints so that it prevents single user from flooding API with requests. 
+Reconciliation locks candidate event rows with `FOR UPDATE SKIP LOCKED`, then
+locks a qualifying existing outbox row in the same transaction. Concurrent
+reconciliation runs cannot recover the same event. If outbox dispatch attempts
+remain, it resets that row to `PENDING`, clears its dispatched timestamp, and
+makes it available immediately. It does not insert a new row or reuse a
+deduplication key, change event attempt counters, or call processing directly.
+If the existing outbox attempt count is exhausted, both the message and still
+pending event are dead-lettered rather than rearmed indefinitely. The next
+ordinary dispatcher pass republishes eligible work; if reconciliation crashes
+before commit, the transaction rolls back and the row remains dispatched for a
+later pass. If it crashes after commit, the durable `PENDING` outbox row is
+picked up by the dispatcher.
 
-* Filtering and pagination were added early because log data can grow quickly and returning all records at once is a lot of overhead.
+This complements, rather than replaces, stale-lease recovery:
 
-* WebSockets used instead of polling because they let clients to receive updates immediately while reducing unnecessary HTTP requests.
+| Mechanism | Recovered state | Action |
+|---|---|---|
+| Stale event recovery | Event already `PROCESSING` with an expired event lease | Clear claim and schedule the normal event retry, or dead-letter at the attempt limit |
+| Pending-task reconciliation | Event remains `PENDING` after its `PROCESS_EVENT` message is `DISPATCHED` longer than the grace period | Re-arm the same outbox row, or dead-letter both when dispatch attempts are exhausted |
 
-* A dedicated Alerts table to separate security findings from raw event data and make alert management simpler.
+## 12. Dead letters and administrator redrive
 
-* Threat detection logic since independent rule functions so that new detection rules can be added without modifying event ingestion logic.
+`GET /admin/dead-letters` and the event/outbox redrive endpoints require
+`get_current_admin`; a normal authenticated user receives `403`. Inspection is
+bounded and excludes event payloads and tenant identifiers. New registrations
+are not administrators, and no public endpoint grants administrator status.
 
-* Redis Pub/Sub decouples event ingestion and alert distribution from client communication, providing a flexible foundation for real-time updates and future integrations.
+Redrive is permitted only from dead-letter state. The operation records the
+operator identity and previous attempt counts in `event_redrives` in the
+database transaction that requeues the event or selected outbox work. The
+unique redrive audit and state checks prevent a repeated request from silently
+replaying already requeued work. Cumulative event-attempt tracking is retained
+separately from the current processing-attempt counter.
 
-* Redis is used both for Pub/Sub messaging and as the Celery message broker to reduce infrastructure complexity.
+## 13. Metrics and dashboards
 
-* Celery processes threat detection asynchronously so that API requests remain responsive while making the architecture more scalable and similar to real-world systems.
+The API exposes FastAPI HTTP metrics and pipeline metrics at `/metrics`.
+Workers expose aggregate Prometheus metrics on internal port `8001`, scraped
+over the Compose network. Metrics cover accepted/processed events, processing
+latency, outbox dispatch, retries, recovery, dead letters, and external
+dependency failures. Labels are bounded state or pipeline names and do not
+contain user IDs, event IDs, or payloads. Database-backed outbox gauges are
+unavailable when PostgreSQL cannot be queried.
 
-* PostgreSQL remains the source of truth while Elasticsearch stores a searchable copy of events optimized for full-text search. This separates transactional storage from search functionality.
+Reconciliation exports bounded, unlabeled counters:
+`lighthouse_process_event_reconciliation_events_examined_total`,
+`lighthouse_process_event_reconciliation_events_recovered_total`, and
+`lighthouse_process_event_reconciliation_failures_total`. The failure counter
+counts failed reconciliation runs that roll back; examined counts qualifying
+candidate events selected by a run, and recovered counts rows successfully
+re-armed after commit.
 
-* Events are indexed into Elasticsearch by Celery workers after detection processing so that API response times remain fast and search indexing happens asynchronously.
+Grafana provisions its Prometheus datasource and Lighthouse Event Pipeline
+dashboard from `grafana/provisioning/` and `grafana/dashboards/`.
+Prometheus/Grafana monitor Lighthouse operations; Elasticsearch/Kibana
+support security-event search and exploration.
 
-* Kibana was chosen because it integrates directly with Elasticsearch and provides dashboards for exploring indexed security events without building a custom visualization interface.
+## 14. Readiness and failure behavior
 
-* Application monitoring was intentionally separated from security monitoring. Elasticsearch and Kibana are responsible for indexing and analyzing security events, while Prometheus and Grafana monitor the health and performance of the Lighthouse application itself.
+`GET /health/ready` checks PostgreSQL (`SELECT 1`), Redis (`PING`), and
+Elasticsearch (`ping`). It returns `503` if any dependency is unavailable. It
+does not check Celery worker liveness or prove that queued work is progressing.
+`GET /health/redis` is a separate Redis connectivity check.
+
+| Failure | Current behavior |
+|---|---|
+| PostgreSQL unavailable | API persistence/health checks fail; database-backed work cannot be claimed or recorded |
+| Redis broker unavailable during task submission | Outbox dispatch fails and retries/dead-letters according to outbox policy |
+| Redis Pub/Sub unavailable | Publication outbox retries; clients have no durable replay |
+| Elasticsearch unavailable | Index outbox retries; PostgreSQL event remains canonical |
+| Worker fails after claiming an event | Event processing lease eventually expires and recovery retries/dead-letters |
+| Dispatcher exits with a claimed outbox row | Outbox lease expiry is recovered and the operation is retried/dead-lettered |
+| Broker task is lost before an event claim | Pending-task reconciliation re-arms the existing message after the grace period; exhausted dispatch attempts are dead-lettered |
+| WebSocket client disconnects | Listener tasks are cancelled and Pub/Sub/Redis resources are closed |
+
+## 15. Rate limiting
+
+SlowAPI applies IP-based rate limiting to login (`5/minute`) and event
+ingestion. The ingestion ceiling is controlled by the positive-integer
+`EVENT_INGEST_RATE_LIMIT_PER_MINUTE` environment variable and defaults to
+`120/minute`. Benchmark deployments can explicitly raise the value for their
+controlled workload. This does not constitute per-user or distributed quota
+management.
+
+## 16. Design decisions and trade-offs
+
+- **PostgreSQL as source of truth:** transactional ownership, event/alert
+  integrity, outbox intents, state transitions, and audit history reside in
+  one database. Elasticsearch is a rebuildable/search-oriented projection.
+- **Transactional outbox:** commits event/alert state together with required
+  dispatch intents, so API or worker process failure does not erase the
+  database record of pending side effects. External operations remain outside
+  the SQL transaction and may be repeated.
+- **Separate event and outbox state:** successful Celery enqueue does not mean
+  event rules completed; the two workflows have different leases, retries, and
+  failure modes.
+- **Leases plus row locks:** PostgreSQL arbitrates concurrent claims and
+  permits recovery after the owning process stops. Lease duration and network
+  timeout configuration must remain compatible.
+- **Redis Pub/Sub for live updates:** simple and low-latency, but intentionally
+  ephemeral and without consumer acknowledgement/replay. It is not the durable
+  outbox or a substitute for reading events/alerts from their APIs.
+- **Stable Elasticsearch IDs:** retries overwrite the same indexed document,
+  while the SQL record remains authoritative.
+- **Asynchronous processing:** event ingestion returns after the database
+  transaction rather than waiting for detection, indexing, or client delivery.
+- **Operational visibility:** metrics expose bounded aggregates without
+  tenant or event identifiers; database-backed backlog gauges depend on the
+  database being available.
+- **Single-worker benchmark limitation:** the recorded sustained-load run
+  showed backlog growth at an offered 50 events/s with one solo worker. Its
+  result is not a capacity claim for other worker counts or hardware.
+
+## 17. Related documentation
+
+- [Project setup, API, and benchmark summary](../../README.md)
+- [Stage 4 baseline](../../benchmarks/results/stage4_baseline.md)
+- [Stage 5 burst benchmark](../../benchmarks/results/stage5_burst_10000.md)
+- [Stage 5 sustained-load benchmark](../../benchmarks/results/stage5_sustained_load.md)
+- [Performance comparison and methodology notes](../../benchmarks/results/performance_comparison.md)

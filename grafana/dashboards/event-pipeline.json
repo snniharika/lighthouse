@@ -1,0 +1,117 @@
+{
+  "id": null,
+  "uid": "lighthouse-event-pipeline",
+  "title": "Lighthouse Event Pipeline",
+  "tags": ["lighthouse", "reliability"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Event acceptance and processing throughput",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "lighthouse-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(lighthouse_events_accepted_total[5m]))", "legendFormat": "Accepted / sec"},
+        {"refId": "B", "expr": "sum(rate(lighthouse_events_processed_total[5m]))", "legendFormat": "Processed / sec"}
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Successful event processing latency",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "datasource": {"type": "prometheus", "uid": "lighthouse-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.50, sum(rate(lighthouse_event_processing_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p50"},
+        {"refId": "B", "expr": "histogram_quantile(0.95, sum(rate(lighthouse_event_processing_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p95"},
+        {"refId": "C", "expr": "histogram_quantile(0.99, sum(rate(lighthouse_event_processing_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p99"}
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Outbox backlog and state",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "lighthouse-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "lighthouse_outbox_messages{status=\"pending\"}", "legendFormat": "Pending"},
+        {"refId": "B", "expr": "lighthouse_outbox_messages{status=\"processing\"}", "legendFormat": "Processing"},
+        {"refId": "C", "expr": "lighthouse_outbox_messages{status=\"dead_letter\"}", "legendFormat": "Dead letter"}
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Outbox dispatch rate and failures",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "lighthouse-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(lighthouse_outbox_dispatched_total[5m]))", "legendFormat": "Dispatched / sec"},
+        {"refId": "B", "expr": "sum(rate(lighthouse_outbox_dispatch_failures_total[5m]))", "legendFormat": "Failures / sec"}
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Retries and dead letters",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "datasource": {"type": "prometheus", "uid": "lighthouse-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (pipeline) (rate(lighthouse_retry_attempts_total[5m]))", "legendFormat": "Retries - {{pipeline}}"},
+        {"refId": "B", "expr": "sum(rate(lighthouse_events_dead_lettered_total[5m]))", "legendFormat": "Events dead-lettered / sec"},
+        {"refId": "C", "expr": "sum(rate(lighthouse_outbox_dead_lettered_total[5m]))", "legendFormat": "Outbox dead-lettered / sec"}
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Celery task failures",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "datasource": {"type": "prometheus", "uid": "lighthouse-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(lighthouse_celery_task_failures_total[5m]))", "legendFormat": "Uncaught task failures / sec"}
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Elasticsearch and Redis publication failures",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 24},
+      "datasource": {"type": "prometheus", "uid": "lighthouse-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum(rate(lighthouse_elasticsearch_index_failures_total[5m]))", "legendFormat": "Elasticsearch / sec"},
+        {"refId": "B", "expr": "sum(rate(lighthouse_redis_publication_failures_total[5m]))", "legendFormat": "Redis / sec"}
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Lease recovery operations",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
+      "datasource": {"type": "prometheus", "uid": "lighthouse-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "sum by (resource) (rate(lighthouse_recovery_operations_total[5m]))", "legendFormat": "Recovered - {{resource}}"}
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Outbox dispatch latency",
+      "type": "timeseries",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 32},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "datasource": {"type": "prometheus", "uid": "lighthouse-prometheus"},
+      "targets": [
+        {"refId": "A", "expr": "histogram_quantile(0.95, sum(rate(lighthouse_outbox_dispatch_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p95"}
+      ]
+    }
+  ]
+}
