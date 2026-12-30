@@ -154,13 +154,13 @@ Typical event progression:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> PENDING
-    PENDING --> PROCESSING: worker claims
-    PROCESSING --> PROCESSED: rules and transaction succeed
-    PROCESSING --> FAILED: retryable failure / attempts remain
-    FAILED --> PROCESSING: retry becomes available
-    PROCESSING --> DEAD_LETTER: permanent failure / attempts exhausted
-    FAILED --> DEAD_LETTER: attempts exhausted
+    [*] --> Pending
+    Pending --> Processing: Worker claims event
+    Processing --> Processed: Rules and transaction succeed
+    Processing --> Failed: Retryable failure, attempts remain
+    Failed --> Processing: Retry becomes available
+    Processing --> DeadLetter: Permanent failure, attempts exhausted
+    Failed --> DeadLetter: Attempts exhausted
 ```
 
 Typical outbox progression:
