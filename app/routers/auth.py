@@ -1,7 +1,13 @@
+import hashlib
+import logging
+import secrets
+
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
 from fastapi import Request
+from fastapi import Response
+from fastapi import status
 from app.rate_limit import limiter
 
 from sqlalchemy.orm import Session
@@ -17,6 +23,11 @@ from app.schemas.schemas import UserCreate
 from app.schemas.schemas import UserResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from app.schemas.schemas import Token
+from app.redis_client import get_redis
+from app.dependencies import get_current_user
+
+logger = logging.getLogger(__name__)
+WS_TICKET_TTL_SECONDS = 30
 
 
 router = APIRouter(
@@ -110,3 +121,40 @@ def login(
         "access_token": access_token,
         "token_type": "bearer",
     }
+
+
+@router.post("/ws-ticket")
+async def create_websocket_ticket(
+    response: Response,
+    current_user=Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "no-store"
+    ticket = secrets.token_urlsafe(32)
+    ticket_key = "websocket-ticket:" + hashlib.sha256(
+        ticket.encode("utf-8")
+    ).hexdigest()
+    redis = get_redis()
+    try:
+        stored = await redis.set(
+            ticket_key,
+            current_user.username,
+            ex=WS_TICKET_TTL_SECONDS,
+            nx=True,
+        )
+        if not stored:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Unable to issue a WebSocket ticket",
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Unable to issue WebSocket ticket")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="WebSocket authentication is temporarily unavailable",
+        ) from exc
+    finally:
+        await redis.aclose()
+
+    return {"ticket": ticket, "expires_in": WS_TICKET_TTL_SECONDS}
