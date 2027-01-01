@@ -29,6 +29,14 @@ export interface AlertStats {
   critical_severity_alerts: number;
 }
 
+export interface AlertFilters {
+  alert_type?: AlertRecord["alert_type"] | "";
+  severity?: Severity | "";
+  status?: "OPEN" | "RESOLVED" | "";
+  start_date?: string;
+  end_date?: string;
+}
+
 export interface EventSearchResponse {
   count: number;
   results: SearchEvent[];

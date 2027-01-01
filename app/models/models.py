@@ -208,6 +208,44 @@ class Event(Base):
     )
 
 
+class AuthenticationAttempt(Base):
+    __tablename__ = "authentication_attempts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"),
+        nullable=True,
+        index=True,
+    )
+    source: Mapped[str] = mapped_column(String(100), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "outcome IN ('FAILURE', 'SUCCESS')",
+            name="ck_authentication_attempts_outcome",
+        ),
+        Index(
+            "ix_auth_attempts_user_outcome_created",
+            "user_id",
+            "outcome",
+            "created_at",
+        ),
+        Index(
+            "ix_auth_attempts_source_outcome_created",
+            "source",
+            "outcome",
+            "created_at",
+        ),
+    )
+
+
 class APIKey(Base):
     __tablename__ = "api_keys"
 
@@ -342,6 +380,12 @@ class OutboxMessage(Base):
         nullable=True,
     )
 
+    authentication_attempt_id: Mapped[int | None] = mapped_column(
+        ForeignKey("authentication_attempts.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
+
     kind: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
@@ -404,7 +448,8 @@ class OutboxMessage(Base):
     __table_args__ = (
         CheckConstraint(
             "kind IN "
-            "('PROCESS_EVENT', 'INDEX_EVENT', 'PUBLISH_EVENT', 'PUBLISH_ALERT')",
+            "('PROCESS_EVENT', 'PROCESS_AUTH_ATTEMPT', 'INDEX_EVENT', "
+            "'PUBLISH_EVENT', 'PUBLISH_ALERT')",
             name="ck_outbox_messages_kind",
         ),
         CheckConstraint(
@@ -417,7 +462,9 @@ class OutboxMessage(Base):
         ),
         CheckConstraint(
             "event_id IS NOT NULL OR "
-            "(kind = 'PUBLISH_ALERT' AND alert_id IS NOT NULL)",
+            "(kind = 'PUBLISH_ALERT' AND alert_id IS NOT NULL) OR "
+            "(kind = 'PROCESS_AUTH_ATTEMPT' "
+            "AND authentication_attempt_id IS NOT NULL)",
             name="ck_outbox_messages_event_or_alert",
         ),
         Index(

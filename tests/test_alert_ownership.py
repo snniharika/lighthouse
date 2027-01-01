@@ -240,24 +240,26 @@ class TestAlertOwnershipAndDetection(unittest.TestCase):
         bob_event = self._add_events(self.user_b.id, "shared-gw", "failed_login", 1)
         self.assertIsNone(self.rules.check_brute_force(self.db, bob_event))
 
-        # User A hits 10 -> alert created for User A.
+        # Ten failures are below the requirement; the eleventh triggers.
         alice_10th = self._add_events(self.user_a.id, "shared-gw", "failed_login", 1)
-        alice_alert = self.rules.check_brute_force(self.db, alice_10th)
+        self.assertIsNone(self.rules.check_brute_force(self.db, alice_10th))
+        alice_11th = self._add_events(self.user_a.id, "shared-gw", "failed_login", 1)
+        alice_alert = self.rules.check_brute_force(self.db, alice_11th)
         self.assertIsNotNone(alice_alert)
         self.assertEqual(alice_alert.user_id, self.user_a.id)
         self.assertEqual(alice_alert.alert_type, self.models.AlertType.BRUTE_FORCE)
 
         # Deduplicated re-evaluation for User A returns None.
-        self.assertIsNone(self.rules.check_brute_force(self.db, alice_10th))
+        self.assertIsNone(self.rules.check_brute_force(self.db, alice_11th))
 
-        # User B adds 9 more (total 10 for User B) -> User A's open alert does NOT suppress User B.
-        bob_10th = self._add_events(self.user_b.id, "shared-gw", "failed_login", 9)
-        bob_alert = self.rules.check_brute_force(self.db, bob_10th)
+        # User B reaches eleven independently; User A's alert does not suppress it.
+        bob_11th = self._add_events(self.user_b.id, "shared-gw", "failed_login", 10)
+        bob_alert = self.rules.check_brute_force(self.db, bob_11th)
         self.assertIsNotNone(bob_alert)
         self.assertEqual(bob_alert.user_id, self.user_b.id)
 
     def test_existing_duplicate_open_alerts_do_not_create_another(self):
-        self._add_events(self.user_a.id, "duplicate-src", "failed_login", 10)
+        self._add_events(self.user_a.id, "duplicate-src", "failed_login", 11)
         self.db.add_all(
             [
                 self.models.Alert(

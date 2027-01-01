@@ -6,10 +6,10 @@ user-owned alerts, index events for search, and publish event and alert updates
 to authenticated WebSocket clients. PostgreSQL is the source of truth.
 
 The event pipeline uses a PostgreSQL transactional outbox to keep work durable
-across API and worker failures. Redis is used as the Celery broker and as an
-ephemeral Pub/Sub transport for live updates. Prometheus and Grafana expose
-operational pipeline health; Elasticsearch and Kibana support event search and
-analysis.
+across API and worker failures. Redis provides the Celery broker, expiring
+API-abuse counters and WebSocket tickets, and ephemeral Pub/Sub transport for
+live updates. Prometheus and Grafana expose operational pipeline health;
+Elasticsearch and Kibana support event search and analysis.
 
 See [the architecture guide](app/docs/ARCHITECTURE.md) for verified component
 responsibilities, processing and delivery state, recovery, and trade-offs.
@@ -21,9 +21,10 @@ frontend, and integration-test environment variables.
 ## Features
 
 - JWT access tokens with password hashing and validation of expiry and claims.
+- User-owned API keys with one-time display, hash-only storage, listing, and revocation.
 - Authenticated event ingestion and user-scoped event list, lookup, and search.
-- Brute-force and suspicious-authentication event rules, plus API-key request
-  abuse detection.
+- Authentication-attempt brute-force and suspicious-authentication detection,
+  submitted-event detection, and API-key request abuse detection.
 - User-owned alerts with user-scoped listing, statistics, lookup, and resolution.
 - Transactional outbox dispatch, processing leases, retry/backoff, recovery, and
   dead-letter handling.
@@ -41,25 +42,29 @@ frontend, and integration-test environment variables.
 Users can create API keys with `POST /auth/api-keys` using a JWT, list key
 metadata with `GET /auth/api-keys`, and revoke a key with
 `DELETE /auth/api-keys/{key_id}`. A new key is shown only in the create
-response; Lighthouse stores only its SHA-256 hash. Send it as
+response; the key has the `lhk_` prefix and 32 random bytes of secret material,
+and Lighthouse stores only its SHA-256 hash. Send it as
 `Authorization: Bearer <api-key>`. Existing JWTs and the configured Fluent Bit
 credential keep their current behavior, but only active API keys are request
 counting identities.
 
-After an API key successfully authenticates to a protected HTTP endpoint,
-Lighthouse tracks that request in a Redis sorted set for that key. An atomic
+Every protected HTTP request whose bearer credential successfully resolves to
+an active API key is tracked for that key, including requests later denied by
+a JWT-only authorization check. This includes the successful HTTP request for
+a WebSocket ticket; the WebSocket connection itself is not counted. An atomic
 Lua script removes entries at or before the 10-second cutoff, adds the current
 request, and detects the 101st request in the sliding window across workers.
-Health checks, metrics, WebSockets, unauthenticated requests, invalid
-credentials, JWT requests, and collector-authenticated requests are not
-counted. Security event records are not used as request proxies.
+Unauthenticated routes such as health and metrics, invalid credentials, JWT
+traffic, and collector-token ingestion are not counted. Security event records
+are not used as request proxies.
 
 The crossing request creates one HIGH-severity, user-owned `API_ABUSE` alert
 for that API key's abuse episode. The alert and an eventless `PUBLISH_ALERT`
 outbox intent commit together, so normal outbox retry and user-channel alert
 delivery apply without creating a synthetic event. Subsequent requests in the
 same episode do not duplicate an unresolved alert. A new alert can be created
-after traffic falls below the threshold and a later burst crosses it again.
+after the previous alert is resolved, traffic falls below the threshold, and a
+later burst crosses it again.
 If Redis is unavailable, the request continues (fail-open); Lighthouse logs a
 sanitized warning and API-abuse counting is temporarily unavailable.
 
@@ -91,7 +96,64 @@ unset LIGHTHOUSE_API_KEY
 ```
 
 The script sends authenticated `GET /events` requests only and prints request
-and response-status totals, never the key. Request count must exceed 100.
+and response-status totals, never the key. `--window-seconds` controls the
+client's send schedule, not the detector's fixed 10-second window; network and
+server scheduling can change actual arrival times. Use the automated tests for
+deterministic boundary checks and inspect the user's alerts after a live run.
+After the controlled run, revoke the temporary key using the user's JWT and
+the key ID returned by its creation response:
+
+```bash
+read -rsp "Owner access token: " LIGHTHOUSE_ACCESS_TOKEN
+printf '\n'
+read -rp "API key ID: " LIGHTHOUSE_API_KEY_ID
+export LIGHTHOUSE_ACCESS_TOKEN LIGHTHOUSE_API_KEY_ID
+curl --fail-with-body -X DELETE \
+  -H "Authorization: Bearer ${LIGHTHOUSE_ACCESS_TOKEN}" \
+  http://localhost:8000/auth/api-keys/${LIGHTHOUSE_API_KEY_ID}
+unset LIGHTHOUSE_ACCESS_TOKEN LIGHTHOUSE_API_KEY_ID
+```
+
+## Authentication-attempt detection
+
+Lighthouse records every login attempt that reaches authentication, including
+successful logins, incorrect passwords for existing accounts, and unknown
+usernames. Known-account attempts also create normalized `failed_login` or
+`successful_login` Events and enter the normal event/outbox pipeline. Unknown
+usernames are stored in the dedicated `authentication_attempts` table with no
+submitted username or password and no ordinary-user owner; this avoids
+assigning unknown-account traffic to an unrelated user. The existing outbox
+processor evaluates these records and persists resulting alerts transactionally.
+Unowned unknown-username brute-force alerts are visible and delivered only to
+administrators.
+
+The source IP comes from the direct ASGI client connection (`request.client.host`).
+Forwarded headers such as `X-Forwarded-For` are not trusted by Lighthouse.
+When deploying behind a reverse proxy, configure Uvicorn's trusted proxy
+addresses explicitly and restrict direct access to the API to that proxy.
+
+The login endpoint's SlowAPI limit is 15 requests per minute per source IP.
+This allows 11 validated failures to reach the detection threshold while
+retaining IP-based throttling. Requests rejected by that limiter do not reach
+credential validation and are not recorded as authentication attempts.
+
+## Detection rules
+
+| Alert type | Implemented condition | Identity and window | Severity / behavior |
+|---|---|---|---|
+| `API_ABUSE` | More than 100 authenticated requests | Active API-key ID; sliding 10 seconds | HIGH; per-key abuse episodes are deduplicated while unresolved. |
+| `BRUTE_FORCE` | At least 11 matching failures | Same known user and source IP, or unknown usernames grouped by source IP; 60 seconds | HIGH; one unresolved alert per identity/source. |
+| `SUSPICIOUS_AUTH` | A successful login after at least 50 matching failures | Same known user and source IP; 24 hours | CRITICAL; one unresolved alert per user/source. |
+
+The authentication-attempt rules operate on records created by Lighthouse's
+login handler. The existing event-driven rules remain available for submitted
+security Events and do not treat arbitrary Event sources as API-key identities.
+Brute-force detection uses strictly more than 10 failures in the 60-second
+window. The alert list accepts `alert_type` (`BRUTE_FORCE`, `API_ABUSE`, or
+`SUSPICIOUS_AUTH`), `severity` (`LOW`, `MEDIUM`, `HIGH`, or `CRITICAL`),
+`status` (`OPEN` or `RESOLVED`), inclusive UTC calendar dates
+`start_date=YYYY-MM-DD` and `end_date=YYYY-MM-DD`, plus `skip` and `limit`.
+Date bounds must be valid and `start_date` must not follow `end_date`.
 
 ## Technology
 
@@ -108,10 +170,11 @@ and response-status totals, never the key. Request count must exceed 100.
 
 ## Event-processing flow
 
-1. A user authenticates and submits an event to the API, or a configured
-   Fluent Bit collector submits a batch for its server-assigned owner.
-2. The API validates the payload and atomically persists the event plus
-   `PROCESS_EVENT` and `PUBLISH_EVENT` outbox records in PostgreSQL.
+1. A user submits an event, a configured Fluent Bit collector submits a batch
+   for its server-assigned owner, or a login attempt reaches authentication.
+2. The API atomically persists events and their outbox records. Login attempts
+   are persisted with `PROCESS_AUTH_ATTEMPT`; known-user login attempts also
+   create normalized authentication Events and their normal event outbox rows.
 3. Celery Beat schedules the outbox dispatcher. The dispatcher claims available
    rows using PostgreSQL locks and leases, then queues event processing or
    performs the relevant side effect.
@@ -177,9 +240,11 @@ lighthouse/
 ## Setup
 
 ### Prerequisites
-
-- Docker Engine and the Docker Compose v2 plugin (`docker compose`).
-- Python 3.12 if running tests, benchmark clients, or Alembic commands locally.
+- Docker Engine and Docker Compose v2.24 or newer (`docker compose`).
+- Python 3.12 and pip if running tests, benchmark clients, or Alembic commands
+  locally.
+- Node.js and npm if running the frontend outside Docker. The frontend
+  container uses Node.js 22.
 
 ### Configure and start
 
@@ -202,19 +267,46 @@ application rejects the placeholder. Do not commit `.env`.
 
 The committed Compose file publishes development-service ports on
 `127.0.0.1`; container-to-container communication continues to use service
-names and internal ports. PostgreSQL's default host port is `5432`. If a
-machine-local Compose override maps another host port, use that port for host
-tools such as benchmark database connections; it does not change the
-container-side `db:5432` URL.
+names and internal ports. The regular Lighthouse PostgreSQL service uses host
+port `5432`. The separate integration-test PostgreSQL container uses host port
+`5433`; it is not the Compose `db` service and has its own data volume.
 
 ```bash
 docker compose up --build -d
 docker compose ps
+docker compose exec db sh -lc 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 docker compose exec api alembic upgrade head
 ```
 
 The API container does not automatically apply database migrations. Run the
 migration command explicitly for a new or upgraded database.
+This applies the authentication-attempt schema revision as well; existing
+event and alert records are preserved.
+Compose waits for PostgreSQL, Redis, and Elasticsearch health before starting
+the API or worker. The API readiness check uses `/health/ready`; Prometheus
+waits for the API and worker, Grafana waits for Prometheus, and Kibana waits for
+Elasticsearch. `docker compose ps` shows each service's health state.
+
+The API is available at <http://localhost:8000>; interactive OpenAPI
+documentation is at <http://localhost:8000/docs> and the ReDoc view is at
+<http://localhost:8000/redoc>. Compose binds these development ports to
+loopback on the host.
+
+### Start the frontend locally
+
+In another terminal, from the repository root:
+
+```bash
+cd frontend
+cp -n .env.example .env
+npm ci
+npm run dev
+```
+
+Open <http://localhost:5173>. Vite proxies `/api` HTTP and WebSocket requests
+to `http://127.0.0.1:8000`. See the [frontend guide](frontend/README.md) for a
+static production build and deployment proxy notes. `VITE_*` values are
+embedded in the browser bundle and must never contain secrets.
 
 ### Local Compose security boundary
 
@@ -232,6 +324,31 @@ service.
 python3.12 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/pip install -r requirements-dev.txt
+```
+
+### Run the backend tests
+
+Most tests use in-memory SQLite, test doubles, and mocked external clients; no
+Compose service is needed for this group:
+
+```bash
+.venv/bin/python -m pytest -q --ignore=tests/test_event_pipeline_postgres.py
+```
+
+The optional real-Redis API-abuse test in `tests/test_api_abuse.py` is skipped
+unless `LIGHTHOUSE_TEST_REDIS_URL` is set. Use a disposable test Redis
+database, preferably database 15, and run
+`.venv/bin/python -m pytest -q tests/test_api_abuse.py` to include it. The
+separate PostgreSQL pipeline integration file additionally requires the
+PostgreSQL, Redis, and Elasticsearch test services described below. The full
+suite therefore requires those services and the required test variables.
+
+The frontend's production build can be checked separately:
+
+```bash
+cd frontend
+npm ci
+npm run build
 ```
 
 ### PostgreSQL event-pipeline integration tests
@@ -336,7 +453,38 @@ configuration does not independently scrape PostgreSQL, Redis, Elasticsearch,
 Kibana, or host-level metrics, and it does not add health probes for those
 services.
 
-### Kibana Discover
+The API's HTTP instrumentation exports `http_requests_total` with bounded
+`handler`, grouped `status` (`2xx`, `4xx`, etc.), and `method` labels;
+`http_request_duration_seconds` with `handler` and `method` labels; and
+`http_request_duration_highr_seconds` without labels. The API also exports
+application/pipeline metrics. Examples for Prometheus's expression browser:
+
+```promql
+# HTTP requests per second, across the API handlers
+sum(rate(http_requests_total[5m]))
+
+# Fraction of observed HTTP requests returning 4xx or 5xx responses
+sum(rate(http_requests_total{status=~"4xx|5xx"}[5m]))
+/
+sum(rate(http_requests_total[5m]))
+
+# API p95 latency from the high-resolution, unlabeled histogram
+histogram_quantile(
+  0.95,
+  sum(rate(http_request_duration_highr_seconds_bucket[5m])) by (le)
+)
+
+# API-key requests and alert-generation rates
+sum(rate(lighthouse_api_abuse_requests_observed_total[5m]))
+sum(rate(lighthouse_api_abuse_alerts_generated_total[5m]))
+```
+
+HTTP request metrics include every instrumented HTTP route, while the
+API-abuse counters include only successfully authenticated API-key requests.
+The provisioned dashboard currently focuses on event processing and outbox
+health; it does not contain API-abuse panels.
+
+### Kibana and Elasticsearch
 
 Use the local Kibana URL in the service table above. A Kibana data view is
 **not** provisioned automatically. In Kibana, open **Stack Management →
@@ -345,6 +493,28 @@ Kibana → Data Views**, choose **Create data view**, set the index pattern to
 view, then open **Discover** and select it to inspect indexed Lighthouse
 events. Events appear after the asynchronous Elasticsearch indexing step; the
 PostgreSQL record remains canonical.
+
+The index is created by the API at startup with mappings for `source`
+(`keyword`), `severity` (`keyword`), `message` (`text`), `timestamp` (`date`),
+`user_id` (`integer`), and `metadata` (`object`, with Elasticsearch dynamic
+mapping for its contents). The outbox indexes each document with the stable
+PostgreSQL event ID. The authenticated `GET /events/search` API searches
+`message` using a match query, filters by the caller's `user_id`, and accepts
+optional `q`, `severity`, and `limit` parameters. It returns `count` and
+`results`; only indexed events appear.
+
+No Kibana dashboard or data view is provisioned. The manually maintained
+Lighthouse dashboard (a Kibana saved object outside this repository) contains
+**Event Volume Over Time**, **Events by Severity**, **Events by Event Type**,
+and **Top Source IP Addresses**. To recreate it, use Lens or Kibana
+Visualize against the `lighthouse-events` data view: use `timestamp` as a date
+histogram for event volume, `severity` as a terms bucket, the dynamically
+mapped `metadata.event_type.keyword` as a terms bucket for event type, and
+`source` as a terms bucket for source address. Add those visualizations to a
+new dashboard and save it manually. `source` is a general event field, so it
+represents an IP only when producers populate it with an address. The event
+type is carried in metadata by the Fluent Bit integration; other producers
+may omit it.
 
 ## Configuration
 
@@ -356,45 +526,114 @@ variables.
 
 ## API overview
 
-Registration and login are public. The health and metrics endpoints do not
-require JWT authentication. Normal protected HTTP endpoints require
-`Authorization: Bearer <access-token>` or an active user-owned API key; event
-ingestion also accepts the configured `X-Lighthouse-Ingestion-Token` collector
-credential. Login accepts form-encoded `username` and `password`. Event and
-alert reads are scoped to the authenticated user; an event or alert belonging
-to another user is returned as not found. Elasticsearch search is also
-filtered by the authenticated user's ID.
+Registration and login are public. Login accepts
+`application/x-www-form-urlencoded` fields `username` and `password`.
+Protected HTTP routes accept `Authorization: Bearer <JWT>` or, where API-key
+authentication is permitted, `Authorization: Bearer <API-key>`. Only JWTs can
+create, list, or revoke API keys. The event ingestion route additionally
+accepts the configured `X-Lighthouse-Ingestion-Token` collector credential.
+That collector token is not a user API key and works only for event ingestion;
+send it without an `Authorization` credential (supplying both is rejected).
+Event and alert reads are scoped to the authenticated user; an event or alert
+owned by another user is returned as not found. Elasticsearch search is also
+filtered by the authenticated user's ID. The current ownership boundary is a
+Lighthouse user account; the schema does not define a separate organization or
+tenant entity.
 
 | Method | Path | Purpose / access |
 |---|---|---|
-| `POST` | `/auth/register` | Register a user |
-| `POST` | `/auth/login` | Exchange form credentials for an access token |
-| `POST` | `/auth/api-keys` | JWT-authenticated API-key creation; returns the new key once |
-| `GET` | `/auth/api-keys` | JWT-authenticated list of caller-owned key metadata |
-| `DELETE` | `/auth/api-keys/{key_id}` | JWT-authenticated revocation of a caller-owned key |
-| `POST` | `/auth/ws-ticket` | JWT-authenticated request for a short-lived WebSocket ticket |
-| `POST` | `/events/ingest` | JWT-authenticated event ingestion or configured Fluent Bit collector ingestion |
-| `GET` | `/events` | List the caller's events; optional severity, source, time range, and pagination (`skip` >= 0, `limit` 1–100; default 20) |
-| `GET` | `/events/search` | Search the caller's indexed events in Elasticsearch; optional `q`, severity, and limit |
-| `GET` | `/events/{event_id}` | Retrieve one of the caller's events |
-| `GET` | `/alerts` | List the caller's alerts with pagination (`skip` >= 0, `limit` 1–100; default 20) |
-| `GET` | `/alerts/stats` | Caller-scoped alert counts |
-| `GET` | `/alerts/{alert_id}` | Retrieve one of the caller's alerts |
-| `PATCH` | `/alerts/{alert_id}/resolve` | Resolve one of the caller's alerts |
-| `WS` | `/ws/stream` | Authenticated caller's event stream |
-| `WS` | `/ws/alerts` | Authenticated caller's alert stream |
-| `GET` | `/health/redis` | Redis connectivity check |
-| `GET` | `/health/ready` | PostgreSQL, Redis, and Elasticsearch dependency readiness |
-| `GET` | `/metrics` | API HTTP and pipeline metrics |
-| `GET` | `/admin/dead-letters` | Administrator-only dead-letter inspection |
-| `POST` | `/admin/dead-letters/events/{event_id}/redrive` | Administrator-only event redrive |
-| `POST` | `/admin/dead-letters/outbox/{outbox_id}/redrive` | Administrator-only outbox-message redrive |
+| `GET` | `/` | Public API process response: `{"status":"running"}` |
+| `POST` | `/auth/register` | Public; JSON `{username,email,password}`; `201` with user ID, username, email, and creation time; duplicate username/email returns `400`. |
+| `POST` | `/auth/login` | Public; form fields `username`, `password`; `200` with `access_token` and `token_type`; bad credentials `401`; IP limit `15/minute` (`429` when exceeded). |
+| `POST` | `/auth/api-keys` | JWT only; JSON `{"name":"<label>"}`; `201` returns key metadata and the raw `api_key` once, with `Cache-Control: no-store`; name length 1–64. |
+| `GET` | `/auth/api-keys` | JWT only; returns caller-owned key metadata, including revoked keys; never returns the key or hash. |
+| `DELETE` | `/auth/api-keys/{key_id}` | JWT only; revokes a caller-owned active key; `204`, or `404` if absent, already revoked, or owned by another user. |
+| `POST` | `/auth/ws-ticket` | Authenticated with JWT or active API key; `200` with one-use `ticket` and `expires_in: 30`; Redis failure returns `503`. |
+| `POST` | `/events/ingest` | JWT or API key, or configured collector header; one event or 1–100 event JSON array; `202` with event response(s); IP limit defaults to `120/minute`. |
+| `GET` | `/events` | Authenticated; caller's events; optional `severity`, `source`, `start_time`, `end_time`, `skip` (≥0, default 0), `limit` (1–100, default 20). |
+| `GET` | `/events/search` | Authenticated; caller's indexed events; optional `q`, `severity`, `limit` (1–100, default 50); returns `count` (number returned) and `results`. |
+| `GET` | `/events/{event_id}` | Authenticated; caller-owned event; `404` for another user's or absent event. |
+| `GET` | `/alerts` | Authenticated; caller-owned alerts; optional `alert_type`, `severity`, `status` (`OPEN`/`RESOLVED`), `start_date`, `end_date`, `skip` (≥0), and `limit` (1–100). |
+| `GET` | `/alerts/stats` | Authenticated; caller-scoped total/resolved/unresolved and high/critical counts. |
+| `GET` | `/alerts/{alert_id}` | Authenticated; caller-owned alert; `404` for another user's or absent alert. |
+| `PATCH` | `/alerts/{alert_id}/resolve` | Authenticated; resolves a caller-owned alert and returns its updated representation; `404` if not owned/found. |
+| `WS` | `/ws/stream` | User-specific event stream; JWT in the `Authorization: Bearer` header or a one-use ticket in `ticket` query parameter. |
+| `WS` | `/ws/alerts` | User-specific alert stream; same authentication as `/ws/stream`. |
+| `GET` | `/health/redis` | Public Redis connectivity check. |
+| `GET` | `/health/ready` | Public PostgreSQL, Redis, and Elasticsearch dependency check; `503` if any dependency is unavailable. |
+| `GET` | `/metrics` | Public API HTTP and pipeline metrics in Prometheus format. |
+| `GET` | `/admin/dead-letters` | Administrator only; optional `limit` 1–500 (default 100); `401` unauthenticated, `403` non-admin. |
+| `POST` | `/admin/dead-letters/events/{event_id}/redrive` | Administrator only; requeues dead-lettered event work; `202`, `404` absent, `409` ineligible. |
+| `POST` | `/admin/dead-letters/outbox/{outbox_id}/redrive` | Administrator only; requeues a dead-lettered outbox message; `202`, `404` absent, `409` ineligible. |
+| `GET` | `/docs`, `/redoc`, `/openapi.json` | FastAPI-generated interactive API references; no user authentication. |
 
-For WebSockets, send a normal access JWT in the `Authorization: Bearer` header;
-access JWTs are not accepted as query-parameter credentials. Browser clients
-can instead call `POST /auth/ws-ticket` with JWT authentication and pass the
-returned opaque ticket in the WebSocket `ticket` query parameter. A ticket
-expires after 30 seconds and is consumed once; it is not an access JWT.
+Event JSON requires `source` (max 100 characters), `severity` (`LOW`,
+`MEDIUM`, `HIGH`, or `CRITICAL`), and `message` (max 1000 characters).
+Optional fields are timezone-aware `timestamp`, JSON `metadata` (up to 64 KiB
+and nesting depth 16), and `idempotency_key` (max 255 characters). A batch is
+an array of 1–100 such objects and is validated/persisted atomically. Invalid
+payloads receive FastAPI's `422` validation response. SlowAPI rate-limit
+responses use `429`.
+
+Example event body (values are illustrative, not credentials):
+
+```json
+{
+  "source": "198.51.100.24",
+  "severity": "HIGH",
+  "message": "failed_login",
+  "timestamp": "2027-01-01T12:00:00Z",
+  "metadata": {"event_category": "authentication"},
+  "idempotency_key": "producer-record-unique-id"
+}
+```
+
+An event response contains `id`, `source`, `severity`, `message`, `timestamp`,
+`user_id`, and optional `metadata`. An alert response contains `id`,
+`alert_type`, `severity`, `source_identifier`, `description`, `created_at`,
+and `resolved`; alert statistics contain total, resolved, unresolved,
+high-severity, and critical-severity counts. API-key list responses contain
+`id`, `name`, `created_at`, and `revoked_at`; only the create response adds
+`api_key`. All event and alert representations omit other users' records.
+Alerts can be filtered by ID for lookup or listed with the optional type,
+severity, status, date-range, and pagination query parameters described above.
+
+Protected HTTP routes return `401` for missing or invalid authentication;
+JWT-only API-key management returns `403` for API-key credentials. Event or
+alert lookups outside the caller's ownership return `404`. The administrator
+inspection response contains `events` and `outbox` arrays with IDs, state,
+attempt counts, and sanitized error text; redrive returns the affected ID and
+new state. Readiness returns dependency status, or `503` when a dependency is
+unavailable.
+
+Create a key with a JWT and retain the response's raw `api_key` securely; it
+cannot be retrieved later. Use the exact bearer format for API-key requests:
+
+```bash
+curl --fail-with-body -X POST \
+  -H "Authorization: Bearer ${LIGHTHOUSE_ACCESS_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"controlled-test-key"}' \
+  http://localhost:8000/auth/api-keys
+
+curl --fail-with-body \
+  -H "Authorization: Bearer ${LIGHTHOUSE_API_KEY}" \
+  http://localhost:8000/events
+```
+
+To revoke a key, use its returned `id` with the JWT-authenticated
+`DELETE /auth/api-keys/{key_id}` endpoint. Revocation prevents subsequent
+authentication; the key's metadata remains visible in the owner's key list.
+The example simulation workflow above includes a revocation request; set
+`LIGHTHOUSE_ACCESS_TOKEN` to the owner's JWT and `LIGHTHOUSE_API_KEY_ID` to
+the returned key ID before running it.
+
+For WebSockets, a JWT can be sent in the `Authorization: Bearer` header;
+neither JWTs nor API keys are accepted as WebSocket query credentials.
+Browser clients call `POST /auth/ws-ticket` with either supported HTTP bearer
+credential and pass the returned opaque ticket in the WebSocket `ticket`
+query parameter. A ticket expires after 30 seconds and is consumed once; it
+is not an access JWT.
 Collector ownership is selected by the server-configured
 `FLUENT_BIT_INGEST_USER_ID`, never by a request-body user ID. The readiness
 endpoint does not prove a Celery worker is alive or processing work. It checks
@@ -463,9 +702,10 @@ LIGHTHOUSE_BENCHMARK_COMPLETION_TIMEOUT=900 \
 .venv/bin/python benchmarks/benchmark_search.py --iterations 100
 ```
 
-If a local Compose override uses host port `5433`, use `localhost:5433` in
-`LIGHTHOUSE_BENCHMARK_DATABASE_URL`; the API's container-side URL remains
-`db:5432`. `benchmark_ingest.py` measures HTTP acceptance only.
+Use `localhost:5432` for `LIGHTHOUSE_BENCHMARK_DATABASE_URL` when benchmarking
+the regular Compose database, or `localhost:5433` only when intentionally
+targeting the separate integration-test database. The API's container-side
+URL remains `db:5432`. `benchmark_ingest.py` measures HTTP acceptance only.
 `benchmark_pipeline.py` separates HTTP acceptance from persisted processing
 and outbox dispatch; it does not measure WebSocket delivery or alert completion.
 The benchmark output's retry rate is retries divided by event-processing plus
@@ -554,20 +794,23 @@ Grafana.
 Apply migrations explicitly with `docker compose exec api alembic upgrade
 head`. Before a deployment migration, take a database backup and verify a
 restore using a disposable database. The current Alembic head is
-`f31a9b74c2e8_add_event_metadata_and_ingestion_key`. From that head,
-`alembic downgrade -1` runs its downgrade and drops the `events.metadata` and
-`events.idempotency_key` columns and the per-user idempotency unique index.
-Any metadata or idempotency keys stored in those columns are lost.
+`72c3a6e19b4f_add_api_keys_and_eventless_alert_outbox`. The immediately
+preceding revision is `f31a9b74c2e8_add_event_metadata_and_ingestion_key`.
 
-Downgrading one revision further runs
-`a6c41d8e2f90_add_event_redrive_audit`'s downgrade. It drops the
-`event_redrives` table and its audit records, the `events.processing_attempts_total`
-column and its check constraint, and the `users.is_admin` column. These schema
-changes discard event metadata, idempotency data, redrive history, cumulative
-attempt history, and administrator assignments; a downgrade cannot reconstruct
-them. Back up the database before downgrading, and verify any restore against
-a disposable database. Backup/restore procedures have not been validated
-against production data.
+Downgrades are destructive:
+
+1. `72c3a6e19b4f` to `f31a9b74c2e8` removes API-key storage and eventless alert
+   outbox support. Its downgrade deletes eventless outbox rows and eventless
+   redrive audit rows.
+2. `f31a9b74c2e8` to `a6c41d8e2f90` drops `events.metadata`,
+   `events.idempotency_key`, and the per-user idempotency unique index.
+3. `a6c41d8e2f90` to `91dc2b8a7f31` drops the `event_redrives` table and its
+   audit records, `events.processing_attempts_total` and its check constraint,
+   and `users.is_admin`.
+
+Back up before downgrading and verify any restore against a disposable
+database. Backup/restore procedures have not been validated against production
+data.
 
 For a local Compose database, a backup can be created with:
 
@@ -581,6 +824,48 @@ database with user data:
 ```bash
 docker compose exec -T db sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" "$POSTGRES_DB"' < lighthouse-backup.sql
 ```
+
+## Security considerations and limitations
+
+- The supplied Compose deployment is for local development. It binds service
+  ports to host loopback, but Redis and Elasticsearch have no authentication
+  configured and Elasticsearch explicitly runs with security disabled.
+  Prometheus, Kibana, and Flower have no authentication configured by this
+  project; Grafana uses image defaults and the project provisions no custom
+  admin credentials. Do not expose this stack to untrusted networks.
+- Use a unique PostgreSQL password and a random `JWT_SECRET_KEY` of at least
+  32 bytes. Keep `.env`, collector credentials, and API keys out of source
+  control, command history, browser bundles, and logs. API keys are shown only
+  once and stored as SHA-256 hashes; revoke keys that may have been exposed.
+- TLS termination, hardened service authentication/networking, backups,
+  restore testing, secret rotation, and production access controls must be
+  designed for the deployment environment. This repository does not establish
+  production readiness.
+- API abuse detection fails open when Redis is unavailable and can miss
+  requests during the outage. Detection is fixed at 100 requests per 10
+  seconds and is not configurable through environment variables.
+- Login authentication attempts are recorded automatically and processed by
+  the outbox pipeline. Existing event-driven rules remain separately available
+  for submitted security events. The login route's 15-per-minute IP limit
+  means rate-limited requests do not reach authentication or detection.
+- Redis Pub/Sub is ephemeral; disconnected WebSocket clients have no replay.
+  Outbox retries can produce duplicate external side effects. Lighthouse does
+  not promise exactly-once delivery.
+- Prometheus scrapes application and worker metrics only; infrastructure
+  exporters and host-level metrics are not configured. Kibana's data view and
+  dashboard require manual setup.
+- The recorded benchmark results are workload-specific and do not establish
+  production capacity or a controlled before/after improvement. See the
+  [benchmark reports](benchmarks/results/performance_comparison.md).
+
+## Future improvements
+
+- Add service-level authentication, TLS, and infrastructure metrics for
+  non-local deployments.
+- Provision Kibana's data view and visualizations as versioned deployment
+  assets, if that fits the intended operations model.
+- Extend API-abuse panels in Grafana while retaining bounded metric labels.
+- Add deployment-specific backup/restore and secret-rotation automation.
 
 ## License
 

@@ -481,7 +481,7 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
                 message="failed_login",
                 timestamp=timestamp,
             )
-            for _ in range(10)
+            for _ in range(11)
         ]
         self.db.add_all(events)
         self.db.commit()

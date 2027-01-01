@@ -18,6 +18,7 @@ from app.auth_utils import create_access_token
 from app.crud.user import create_user
 from app.crud.user import get_user_by_email
 from app.crud.user import get_user_by_username
+from app.crud.authentication_attempts import record_authentication_attempt
 from app.crud.api_keys import create_api_key
 from app.crud.api_keys import generate_api_key
 from app.crud.api_keys import get_api_keys_for_user
@@ -43,6 +44,14 @@ router = APIRouter(
     prefix="/auth",
     tags=["Authentication"],
 )
+
+
+def _client_ip(request: Request) -> str:
+    client = request.client
+    if client is None or not client.host:
+        return "unknown"
+    return client.host[:100]
+
 
 #can check with curl <url> (curl sends GET req to the mentioned url)
 @router.post(
@@ -94,18 +103,24 @@ def register(
     "/login",
     response_model=Token,
 )
-@limiter.limit("5/minute")
+@limiter.limit("15/minute")
 def login(
     request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ):
+    source = _client_ip(request)
     user = get_user_by_username(
         db,
         form_data.username,
     )
 
     if not user:
+        record_authentication_attempt(
+            db=db,
+            source=source,
+            outcome="FAILURE",
+        )
         raise HTTPException(
             status_code=401,
             detail="Invalid credentials",
@@ -115,6 +130,12 @@ def login(
         form_data.password,
         user.hashed_password,
     ):
+        record_authentication_attempt(
+            db=db,
+            source=source,
+            outcome="FAILURE",
+            user_id=user.id,
+        )
         raise HTTPException(
             status_code=401,
             detail="Invalid credentials",
@@ -124,6 +145,12 @@ def login(
         {
             "sub": user.username,
         }
+    )
+    record_authentication_attempt(
+        db=db,
+        source=source,
+        outcome="SUCCESS",
+        user_id=user.id,
     )
 
     return {
