@@ -293,6 +293,54 @@ class TestFluentBitIngestion(unittest.TestCase):
         self.assertEqual(malformed_batch.status_code, 422)
         self.assertEqual(self.db.query(self.models.Event).count(), 0)
 
+    def test_event_input_lengths_and_metadata_limits_are_validated(self):
+        oversized_source = self.client.post(
+            "/events/ingest",
+            headers=self.collector_headers,
+            json={**self._event(), "source": "s" * 101},
+        )
+        oversized_message = self.client.post(
+            "/events/ingest",
+            headers=self.collector_headers,
+            json={**self._event(), "message": "m" * 1001},
+        )
+        oversized_metadata = self.client.post(
+            "/events/ingest",
+            headers=self.collector_headers,
+            json={
+                **self._event(),
+                "metadata": {"original_message": "x" * (64 * 1024)},
+            },
+        )
+        deeply_nested = {}
+        nested_cursor = deeply_nested
+        for _ in range(16):
+            nested_cursor["child"] = {}
+            nested_cursor = nested_cursor["child"]
+        overly_deep_metadata = self.client.post(
+            "/events/ingest",
+            headers=self.collector_headers,
+            json={**self._event(), "metadata": deeply_nested},
+        )
+
+        self.assertEqual(oversized_source.status_code, 422)
+        self.assertEqual(oversized_message.status_code, 422)
+        self.assertEqual(oversized_metadata.status_code, 422)
+        self.assertEqual(overly_deep_metadata.status_code, 422)
+        self.assertEqual(self.db.query(self.models.Event).count(), 0)
+
+        valid_metadata = self.client.post(
+            "/events/ingest",
+            headers=self.collector_headers,
+            json={
+                **self._event(),
+                "metadata": {
+                    "nested": [{"key": "value", "count": 2, "success": True}]
+                },
+            },
+        )
+        self.assertEqual(valid_metadata.status_code, 202)
+
     def test_retried_delivery_is_idempotent_per_owner(self):
         payload = self._event("stable-journal-cursor")
         first = self.client.post(

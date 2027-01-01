@@ -6,6 +6,8 @@ import { useRealtime } from "../contexts/RealtimeContext";
 import { api, formatApiError } from "../lib/api";
 import type { AlertRecord, AlertStats } from "../types";
 
+const ALERT_PAGE_SIZE = 50;
+
 export function AlertsPage() {
   const [alerts, setAlerts] = useState<AlertRecord[]>([]);
   const [stats, setStats] = useState<AlertStats | null>(null);
@@ -13,13 +15,19 @@ export function AlertsPage() {
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
   const [resolving, setResolving] = useState<number | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
   const { latestAlert } = useRealtime();
 
   const load = useCallback(async () => {
     setError("");
     try {
-      const [rows, summary] = await Promise.all([api.alerts(), api.alertStats()]);
+      const [rows, summary] = await Promise.all([
+        api.alerts(0, ALERT_PAGE_SIZE),
+        api.alertStats(),
+      ]);
       setAlerts(rows);
+      setHasMore(rows.length === ALERT_PAGE_SIZE);
       setStats(summary);
     } catch (err) {
       setError(formatApiError(err));
@@ -27,6 +35,20 @@ export function AlertsPage() {
       setLoading(false);
     }
   }, []);
+
+  async function loadMore() {
+    setLoadingMore(true);
+    setError("");
+    try {
+      const rows = await api.alerts(alerts.length, ALERT_PAGE_SIZE);
+      setAlerts((current) => [...current, ...rows]);
+      setHasMore(rows.length === ALERT_PAGE_SIZE);
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   useEffect(() => {
     void load();
@@ -41,7 +63,13 @@ export function AlertsPage() {
     setFeedback("");
     try {
       await api.resolveAlert(id);
-      await load();
+      setAlerts((current) =>
+        current.map((alert) =>
+          alert.id === id ? { ...alert, resolved: true } : alert,
+        ),
+      );
+      const summary = await api.alertStats();
+      setStats(summary);
       setFeedback("Alert marked as resolved.");
     } catch (err) {
       setError(formatApiError(err));
@@ -127,6 +155,18 @@ export function AlertsPage() {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+        {hasMore && !loading && !error && (
+          <div className="flex justify-center border-t border-line p-4">
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={loadingMore}
+              onClick={() => void loadMore()}
+            >
+              {loadingMore ? "Loading..." : "Load more alerts"}
+            </button>
           </div>
         )}
       </Card>

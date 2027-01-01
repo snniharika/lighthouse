@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+import json
+import math
 from typing import Annotated, Any
 
 from pydantic import BaseModel
@@ -10,6 +12,9 @@ from pydantic import field_validator
 from app.enums import SeverityLevel
 from app.models.models import AlertSeverity
 from app.models.models import AlertType
+
+MAX_EVENT_METADATA_BYTES = 64 * 1024
+MAX_EVENT_METADATA_DEPTH = 16
 
 
 # User Schemas
@@ -37,12 +42,58 @@ class UserResponse(BaseModel):
 
 # Event Schemas
 class EventCreate(BaseModel):
-    source: str
+    source: str = Field(max_length=100)
     severity: SeverityLevel
-    message: str
+    message: str = Field(max_length=1000)
     timestamp: datetime | None = None
     metadata: dict[str, Any] | None = None
     idempotency_key: str | None = Field(default=None, max_length=255)
+
+    @field_validator("metadata")
+    @classmethod
+    def validate_metadata(
+        cls, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if value is None:
+            return None
+
+        def validate_value(item: Any, depth: int) -> None:
+            if depth > MAX_EVENT_METADATA_DEPTH:
+                raise ValueError(
+                    f"metadata nesting must not exceed {MAX_EVENT_METADATA_DEPTH}"
+                )
+            if isinstance(item, dict):
+                if any(not isinstance(key, str) for key in item):
+                    raise ValueError("metadata object keys must be strings")
+                for child in item.values():
+                    validate_value(child, depth + 1)
+            elif isinstance(item, list):
+                for child in item:
+                    validate_value(child, depth + 1)
+            elif item is None or isinstance(item, (str, bool, int)):
+                return
+            elif isinstance(item, float) and math.isfinite(item):
+                return
+            else:
+                raise ValueError("metadata must contain JSON-compatible values")
+
+        validate_value(value, 1)
+        try:
+            metadata_size = len(
+                json.dumps(
+                    value,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode("utf-8")
+            )
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError("metadata must contain JSON-compatible values") from exc
+        if metadata_size > MAX_EVENT_METADATA_BYTES:
+            raise ValueError(
+                f"metadata must not exceed {MAX_EVENT_METADATA_BYTES} UTF-8 bytes"
+            )
+        return value
 
     @field_validator("timestamp")
     @classmethod

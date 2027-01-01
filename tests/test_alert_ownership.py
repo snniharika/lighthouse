@@ -256,6 +256,40 @@ class TestAlertOwnershipAndDetection(unittest.TestCase):
         self.assertIsNotNone(bob_alert)
         self.assertEqual(bob_alert.user_id, self.user_b.id)
 
+    def test_existing_duplicate_open_alerts_do_not_create_another(self):
+        self._add_events(self.user_a.id, "duplicate-src", "failed_login", 10)
+        self.db.add_all(
+            [
+                self.models.Alert(
+                    user_id=self.user_a.id,
+                    alert_type=self.models.AlertType.BRUTE_FORCE,
+                    severity=self.models.AlertSeverity.HIGH,
+                    source_identifier="duplicate-src",
+                    description="existing duplicate",
+                )
+                for _ in range(2)
+            ]
+        )
+        self.db.commit()
+        event = (
+            self.db.query(self.models.Event)
+            .filter_by(user_id=self.user_a.id, source="duplicate-src")
+            .first()
+        )
+
+        self.assertIsNone(self.rules.check_brute_force(self.db, event))
+        self.assertEqual(
+            self.db.query(self.models.Alert)
+            .filter_by(
+                user_id=self.user_a.id,
+                alert_type=self.models.AlertType.BRUTE_FORCE,
+                source_identifier="duplicate-src",
+                resolved=False,
+            )
+            .count(),
+            2,
+        )
+
     def test_suspicious_auth_isolated_by_user(self):
         self._add_events(self.user_a.id, "shared-auth", "failed_login", 50)
         bob_success = self._add_events(self.user_b.id, "shared-auth", "successful_login", 1)
@@ -387,6 +421,19 @@ class TestAlertOwnershipAndDetection(unittest.TestCase):
         self.assertEqual(resp.status_code, 200)
         listed_ids = {item["id"] for item in resp.json()}
         self.assertEqual(listed_ids, {alice_high.id, alice_crit.id})
+        page_one = client.get("/alerts", params={"skip": 0, "limit": 1})
+        page_two = client.get("/alerts", params={"skip": 1, "limit": 1})
+        self.assertEqual(page_one.status_code, 200)
+        self.assertEqual(page_two.status_code, 200)
+        self.assertEqual(len(page_one.json()), 1)
+        self.assertEqual(len(page_two.json()), 1)
+        self.assertNotEqual(page_one.json()[0]["id"], page_two.json()[0]["id"])
+        self.assertEqual(
+            client.get("/alerts", params={"skip": -1}).status_code, 422
+        )
+        self.assertEqual(
+            client.get("/alerts", params={"limit": 101}).status_code, 422
+        )
 
         # Stats are scoped strictly to User A
         stats = client.get("/alerts/stats", params={"user_id": self.user_b.id}).json()

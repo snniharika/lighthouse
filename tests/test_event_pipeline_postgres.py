@@ -401,6 +401,46 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
             1,
         )
 
+    def test_concurrent_events_crossing_same_threshold_create_one_alert(self):
+        source = f"concurrent-alert-{uuid4().hex}"
+        timestamp = datetime.now(timezone.utc)
+        events = [
+            self.models.Event(
+                user_id=self.user.id,
+                source=source,
+                severity="HIGH",
+                message="failed_login",
+                timestamp=timestamp,
+            )
+            for _ in range(10)
+        ]
+        self.db.add_all(events)
+        self.db.commit()
+        event_ids = [event.id for event in events[-2:]]
+        start = threading.Barrier(2)
+
+        def evaluate(event_id):
+            with self.Session() as db:
+                event = db.query(self.models.Event).filter_by(id=event_id).one()
+                start.wait(timeout=10)
+                return len(self.tasks.run_all_rules(db, event))
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(evaluate, event_ids))
+
+        self.assertEqual(sorted(results), [0, 1])
+        self.assertEqual(
+            self.db.query(self.models.Alert)
+            .filter_by(
+                user_id=self.user.id,
+                alert_type=self.models.AlertType.BRUTE_FORCE,
+                source_identifier=source,
+                resolved=False,
+            )
+            .count(),
+            1,
+        )
+
     def test_postgres_event_and_initial_outbox_are_atomic(self):
         event = self._create_event()
         rows = self.db.query(self.models.OutboxMessage).filter_by(
@@ -685,6 +725,7 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
 
     def test_real_celery_worker_processes_dispatched_event(self):
         import redis
+        from celery.signals import before_task_publish
 
         database_url = make_url(os.environ["LIGHTHOUSE_TEST_POSTGRES_URL"])
         queue_name = f"lighthouse-test-{uuid4().hex}"
@@ -717,10 +758,30 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
         queue_namespace_is_new = not queue_keys and not redis_client.exists(
             queue_binding_key
         )
+        task_result_keys = set()
+
+        def capture_task_result_key(sender=None, headers=None, **_kwargs):
+            if (
+                sender != self.tasks.process_event.name
+                or not isinstance(headers, dict)
+            ):
+                return
+            task_id = headers.get("id")
+            if not isinstance(task_id, str):
+                return
+            result_key = f"celery-task-meta-{task_id}"
+            if not redis_client.exists(result_key):
+                task_result_keys.add(result_key)
+
         try:
             self.assertTrue(
                 queue_namespace_is_new,
                 "Refusing to use a pre-existing Redis queue namespace",
+            )
+            before_task_publish.connect(
+                capture_task_result_key,
+                weak=False,
+                dispatch_uid="lighthouse.test.capture_task_result_key",
             )
             with tempfile.TemporaryDirectory(
                 prefix="lighthouse-worker-metrics-"
@@ -742,6 +803,12 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
                 finally:
                     self.tasks.celery_app.conf.task_default_queue = previous_queue
         finally:
+            before_task_publish.disconnect(
+                capture_task_result_key,
+                dispatch_uid="lighthouse.test.capture_task_result_key",
+            )
+            for result_key in task_result_keys:
+                redis_client.delete(result_key)
             if queue_namespace_is_new:
                 queue_keys = list(redis_client.scan_iter(match=f"{queue_name}*"))
                 if redis_client.exists(queue_binding_key):

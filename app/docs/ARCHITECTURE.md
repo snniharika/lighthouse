@@ -307,6 +307,9 @@ This complements, rather than replaces, stale-lease recovery:
 `get_current_admin`; a normal authenticated user receives `403`. Inspection is
 bounded and excludes event payloads and tenant identifiers. New registrations
 are not administrators, and no public endpoint grants administrator status.
+The repository has no seed command or self-service bootstrap endpoint; local
+operators establish the first administrator through the trusted database
+procedure documented in the root README.
 
 Redrive is permitted only from dead-letter state. The operation records the
 operator identity and previous attempt counts in `event_redrives` in the

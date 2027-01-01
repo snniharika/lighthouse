@@ -313,10 +313,10 @@ user's ID.
 | `POST` | `/auth/login` | Exchange form credentials for an access token |
 | `POST` | `/auth/ws-ticket` | JWT-authenticated request for a short-lived WebSocket ticket |
 | `POST` | `/events/ingest` | JWT-authenticated event ingestion or configured Fluent Bit collector ingestion |
-| `GET` | `/events` | List the caller's events; optional severity, source, time-range, and pagination filters |
+| `GET` | `/events` | List the caller's events; optional severity, source, time range, and pagination (`skip` >= 0, `limit` 1–100; default 20) |
 | `GET` | `/events/search` | Search the caller's indexed events in Elasticsearch; optional `q`, severity, and limit |
 | `GET` | `/events/{event_id}` | Retrieve one of the caller's events |
-| `GET` | `/alerts` | List the caller's alerts |
+| `GET` | `/alerts` | List the caller's alerts with pagination (`skip` >= 0, `limit` 1–100; default 20) |
 | `GET` | `/alerts/stats` | Caller-scoped alert counts |
 | `GET` | `/alerts/{alert_id}` | Retrieve one of the caller's alerts |
 | `PATCH` | `/alerts/{alert_id}/resolve` | Resolve one of the caller's alerts |
@@ -430,14 +430,38 @@ event identifiers.
 ### Dead-letter inspection and redrive
 
 Only users with `users.is_admin = true` can access the administrator
-dead-letter endpoints. New accounts are not administrators. Set administrator
-status only through a trusted operator process, after verifying the intended
-account. For example, an operator with trusted database access can grant the
-flag after checking the target:
+dead-letter endpoints. New accounts are not administrators. The repository
+provides no seed command or public grant endpoint; the supported local
+bootstrap is a trusted operator updating the database after verifying the
+intended account. Use the configured Compose PostgreSQL credentials to open a
+local database session:
+
+```bash
+docker compose exec db sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+In that session, start a transaction and verify the account:
 
 ```sql
-UPDATE users SET is_admin = TRUE WHERE username = 'operator-account';
+BEGIN;
+SELECT id, username, is_admin
+FROM users
+WHERE username = 'operator-account'
+FOR UPDATE;
 ```
+
+Only after verifying the selected row, run the update in the same session:
+
+```sql
+UPDATE users
+SET is_admin = TRUE
+WHERE username = 'operator-account'
+RETURNING id, username, is_admin;
+```
+
+Confirm the returned row is the intended account, then issue `COMMIT` in the
+same session. If it is not, issue `ROLLBACK` instead. Do not grant
+administrator status to an unverified account.
 
 The inspection response includes identifiers, state, attempt counts, and
 sanitized failure text, and omits event payloads and tenant identifiers.

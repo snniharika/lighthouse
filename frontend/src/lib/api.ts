@@ -171,7 +171,10 @@ export const api = {
     if (severity) params.set("severity", severity);
     return request<EventSearchResponse>(`/events/search?${params}`);
   },
-  alerts: () => request<AlertRecord[]>("/alerts"),
+  alerts: (skip = 0, limit = 20) => {
+    const params = new URLSearchParams({ skip: String(skip), limit: String(limit) });
+    return request<AlertRecord[]>(`/alerts?${params}`);
+  },
   alertStats: () => request<AlertStats>("/alerts/stats"),
   resolveAlert: (id: number) =>
     request<AlertRecord>(`/alerts/${id}/resolve`, { method: "PATCH" }),

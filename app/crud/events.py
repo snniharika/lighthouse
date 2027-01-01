@@ -180,7 +180,8 @@ def get_events_by_user(
     return (
         query
         .order_by(
-            Event.timestamp.desc()
+            Event.timestamp.desc(),
+            Event.id.desc(),
         )
         .offset(skip)
         .limit(limit)
