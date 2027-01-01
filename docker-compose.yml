@@ -15,9 +15,12 @@ services:
       - .:/app
 
     depends_on:
-      - db
-      - redis
-      - elasticsearch
+      db:
+        condition: service_started
+      redis:
+        condition: service_started
+      elasticsearch:
+        condition: service_healthy
 
     restart: unless-stopped
 
@@ -133,6 +136,14 @@ services:
     volumes:
       - es_data:/usr/share/elasticsearch/data
 
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS 'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 30s
 
 
     
