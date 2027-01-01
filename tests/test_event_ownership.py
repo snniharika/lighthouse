@@ -2,6 +2,7 @@ import importlib
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -127,6 +128,38 @@ class TestEventOwnership(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual([item["id"] for item in response.json()], [own_event.id])
+
+    def test_event_list_pagination_is_bounded_and_tenant_scoped(self):
+        now = datetime.now(timezone.utc)
+        own_events = []
+        for offset in range(3):
+            event = self.models.Event(
+                user_id=self.alice.id,
+                source="alice-source",
+                severity="HIGH",
+                message=f"event-{offset}",
+                timestamp=now - timedelta(seconds=offset),
+            )
+            own_events.append(event)
+        other_event = self.models.Event(
+            user_id=self.bob.id,
+            source="bob-source",
+            severity="HIGH",
+            message="other-tenant",
+            timestamp=now + timedelta(seconds=1),
+        )
+        self.db.add_all([*own_events, other_event])
+        self.db.commit()
+
+        response = self.client.get("/events", params={"skip": 1, "limit": 1})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([event["message"] for event in response.json()], ["event-1"])
+        self.assertEqual(
+            self.client.get("/events", params={"skip": -1}).status_code, 422
+        )
+        self.assertEqual(
+            self.client.get("/events", params={"limit": 101}).status_code, 422
+        )
 
     def test_event_endpoints_require_authentication(self):
         self.app.dependency_overrides.pop(self.dependencies.get_current_user)

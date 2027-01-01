@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
+from fastapi import Query
 
 from sqlalchemy.orm import Session
 
@@ -26,12 +27,16 @@ router = APIRouter(
     response_model=list[AlertResponse],
 )
 def list_alerts(
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
     current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     return get_alerts(
         db,
         user_id=current_user.id,
+        skip=skip,
+        limit=limit,
     )
 
 

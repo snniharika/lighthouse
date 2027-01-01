@@ -80,6 +80,7 @@ def _event_payload(event: Event) -> dict:
         "message": event.message,
         "timestamp": event.timestamp.isoformat(),
         "user_id": event.user_id,
+        "metadata": event.event_metadata,
     }
 
 

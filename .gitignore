@@ -30,3 +30,7 @@ celerybeat-schedule
 celerybeat-schedule.*
 
 *.log*
+
+# Local database backups and Compose overrides
+*.dump
+docker-compose.override.yml

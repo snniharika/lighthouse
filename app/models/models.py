@@ -3,6 +3,7 @@ from datetime import datetime,timezone
 from sqlalchemy import DateTime
 from sqlalchemy import ForeignKey
 from sqlalchemy import Integer
+from sqlalchemy import JSON
 from sqlalchemy import String
 from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
@@ -93,6 +94,17 @@ class Event(Base):
         nullable=False,
     )
 
+    event_metadata: Mapped[dict | None] = mapped_column(
+        "metadata",
+        JSON,
+        nullable=True,
+    )
+
+    idempotency_key: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
     timestamp: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),
@@ -179,6 +191,12 @@ class Event(Base):
             "ix_events_processing_lease",
             "processing_status",
             "processing_lease_until",
+        ),
+        Index(
+            "uq_events_user_id_idempotency_key",
+            "user_id",
+            "idempotency_key",
+            unique=True,
         ),
     )
 

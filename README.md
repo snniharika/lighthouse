@@ -13,6 +13,10 @@ analysis.
 
 See [the architecture guide](app/docs/ARCHITECTURE.md) for verified component
 responsibilities, processing and delivery state, recovery, and trade-offs.
+See the [Fluent Bit integration guide](fluent-bit/README.md) for the collector
+setup, secure credentials, Ubuntu journal access, and end-to-end verification.
+See the [configuration reference](docs/CONFIGURATION.md) for backend, service,
+frontend, and integration-test environment variables.
 
 ## Features
 
@@ -23,8 +27,10 @@ responsibilities, processing and delivery state, recovery, and trade-offs.
 - Transactional outbox dispatch, processing leases, retry/backoff, recovery, and
   dead-letter handling.
 - Administrator-only dead-letter inspection and audited redrive.
-- Bearer-authenticated, user-specific event and alert WebSocket streams.
+- Authenticated, user-specific event and alert WebSocket streams.
 - PostgreSQL event storage and Elasticsearch event indexing/search.
+- Host-based Fluent Bit collection of Linux SSH authentication events through
+  the existing authenticated event pipeline.
 - API and worker Prometheus metrics, with provisioned Grafana dashboard and
   Prometheus datasource.
 - Docker Compose development stack, including Flower, Kibana, and monitoring.
@@ -44,7 +50,8 @@ responsibilities, processing and delivery state, recovery, and trade-offs.
 
 ## Event-processing flow
 
-1. A user authenticates and submits an event to the API.
+1. A user authenticates and submits an event to the API, or a configured
+   Fluent Bit collector submits a batch for its server-assigned owner.
 2. The API validates the payload and atomically persists the event plus
    `PROCESS_EVENT` and `PUBLISH_EVENT` outbox records in PostgreSQL.
 3. Celery Beat schedules the outbox dispatcher. The dispatcher claims available
@@ -54,8 +61,9 @@ responsibilities, processing and delivery state, recovery, and trade-offs.
    transactionally persists any newly created alerts and follow-on
    `INDEX_EVENT` / `PUBLISH_ALERT` outbox records.
 5. Elasticsearch indexing uses the stable event ID. Event and alert
-   publications use the owning user's Redis channels; WebSocket clients must
-   authenticate with a bearer token before Redis subscription.
+   publications use the owning user's Redis channels; WebSocket clients
+   authenticate with a bearer JWT header or a short-lived, one-use ticket
+   before Redis subscription.
 6. Event-processing state and outbox-delivery state are tracked separately.
    Transient failures are retried with bounded exponential backoff; expired
    leases are recovered; exhausted work is dead-lettered for administrator
@@ -88,6 +96,7 @@ lighthouse/
 │   ├── models/               # SQLAlchemy models
 │   ├── routers/              # Auth, event, alert, health, admin, WebSocket, metrics APIs
 │   └── schemas/              # Pydantic request/response schemas
+├── docs/                     # Configuration and evidence
 ├── alembic/
 │   └── versions/             # Database migration history
 ├── benchmarks/
@@ -102,6 +111,7 @@ lighthouse/
 ├── prometheus.yml
 ├── alembic.ini
 ├── requirements.txt
+├── requirements-dev.txt
 ├── .env.example
 └── README.md
 ```
@@ -148,13 +158,95 @@ docker compose exec api alembic upgrade head
 The API container does not automatically apply database migrations. Run the
 migration command explicitly for a new or upgraded database.
 
+### Local Compose security boundary
+
+The supplied Compose stack is for local development, not a production-hardened
+deployment. Its published service ports bind to loopback. Elasticsearch has
+security disabled, and the Compose Redis service has no authentication
+configured. These services also have no configured TLS. Do not expose this
+stack remotely as-is. Before remote access, configure authentication, TLS,
+network restrictions, and appropriate access controls for every exposed
+service.
+
 ### Python environment for local tests and tools
 
 ```bash
 python3.12 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
-.venv/bin/pip install -r requirements.txt
+.venv/bin/pip install -r requirements-dev.txt
 ```
+
+### PostgreSQL event-pipeline integration tests
+
+The PostgreSQL pipeline integration suite exercises PostgreSQL, Redis, and
+Elasticsearch directly; it does not replace these integrations with mocks.
+It requires a dedicated PostgreSQL database named `lighthouse_stage3_review`,
+owned by `lighthouse_user`, reachable at `127.0.0.1:5433`. This is separate
+from the regular Compose development database (`lighthouse` on host port
+`5432`); do not point the tests at the development database. The example below
+creates a standalone PostgreSQL 16 container with its own named data volume.
+The password is read without echoing and is not placed in the command history.
+
+On first use, start only the required Redis and Elasticsearch Compose services
+and provision the dedicated test database:
+
+```bash
+docker compose up -d redis elasticsearch
+
+read -rsp "New integration-test PostgreSQL password: " LIGHTHOUSE_TEST_POSTGRES_PASSWORD
+printf '\n'
+export POSTGRES_PASSWORD="$LIGHTHOUSE_TEST_POSTGRES_PASSWORD"
+docker run --detach \
+  --name lighthouse-postgres-integration \
+  --publish 127.0.0.1:5433:5432 \
+  --env POSTGRES_DB=lighthouse_stage3_review \
+  --env POSTGRES_USER=lighthouse_user \
+  --env POSTGRES_PASSWORD \
+  --volume lighthouse_postgres_integration_data:/var/lib/postgresql/data \
+  postgres:16
+unset POSTGRES_PASSWORD
+docker exec lighthouse-postgres-integration \
+  pg_isready -U lighthouse_user -d lighthouse_stage3_review
+```
+
+Wait until `pg_isready` reports that PostgreSQL is accepting connections. For
+subsequent runs, use `docker start lighthouse-postgres-integration` instead of
+creating another container. The test suite requires Redis at
+`127.0.0.1:6379`, database **15**, and Elasticsearch at `127.0.0.1:9200`.
+
+The test class creates a uniquely named PostgreSQL schema and drops only that
+schema during teardown. The real Celery subprocess receives a database URL
+whose `search_path` is that schema, and uses a unique Redis queue on database
+15. Redis Pub/Sub tests use unique user channels; the suite never flushes Redis.
+The Elasticsearch retry test writes to a uniquely named
+`lighthouse-test-events-*` index and removes only that index, leaving the
+application's `lighthouse-events` index untouched. No Docker volumes or
+databases are removed.
+
+Set the connection variables without echoing the database password or placing
+it in the command history. The URL is held in the current shell environment
+only:
+
+```bash
+read -rsp "Password for lighthouse_user: " LIGHTHOUSE_TEST_POSTGRES_PASSWORD
+printf '\n'
+export LIGHTHOUSE_TEST_POSTGRES_URL="$(
+  LIGHTHOUSE_TEST_POSTGRES_PASSWORD="$LIGHTHOUSE_TEST_POSTGRES_PASSWORD" \
+  .venv/bin/python -c 'import os; from sqlalchemy.engine import URL; print(URL.create("postgresql+psycopg2", username="lighthouse_user", password=os.environ["LIGHTHOUSE_TEST_POSTGRES_PASSWORD"], host="127.0.0.1", port=5433, database="lighthouse_stage3_review").render_as_string(hide_password=False))'
+)"
+unset LIGHTHOUSE_TEST_POSTGRES_PASSWORD
+export LIGHTHOUSE_TEST_REDIS_URL=redis://127.0.0.1:6379/15
+export LIGHTHOUSE_TEST_ELASTICSEARCH_URL=http://127.0.0.1:9200
+.venv/bin/python -m pytest -q tests/test_event_pipeline_postgres.py
+.venv/bin/python -m pytest -q tests
+```
+
+The Redis and Elasticsearch URLs default to these local test endpoints, but
+setting them explicitly makes the integration configuration visible. The test
+setup rejects non-local services, a Redis database other than 15, and a
+PostgreSQL connection that does not match the test database, user, and port.
+The first command runs the PostgreSQL integration file; the second runs the
+complete Python test suite, including that integration file.
 
 ### Local service URLs
 
@@ -171,53 +263,60 @@ python3.12 -m venv .venv
 The Celery worker exposes its metrics endpoint on container-network-only port
 `8001`; it is scraped by Prometheus and is not published to the host.
 
+### Prometheus and Grafana
+
+The local service table above lists the Prometheus and Grafana endpoints.
+Prometheus's current scrape configuration polls `api:8000/metrics`
+(`lighthouse-api`) and `celery_worker:8001/metrics`
+(`lighthouse-celery-worker`) every 15 seconds.
+The existing provisioned Grafana dashboard is **Lighthouse Event Pipeline** at
+<http://localhost:3000/d/lighthouse-event-pipeline/lighthouse-event-pipeline>.
+The dashboard UID is `lighthouse-event-pipeline`.
+
+These are application and pipeline metrics only. The current Prometheus
+configuration does not independently scrape PostgreSQL, Redis, Elasticsearch,
+Kibana, or host-level metrics, and it does not add health probes for those
+services.
+
+### Kibana Discover
+
+Use the local Kibana URL in the service table above. A Kibana data view is
+**not** provisioned automatically. In Kibana, open **Stack Management →
+Kibana → Data Views**, choose **Create data view**, set the index pattern to
+`lighthouse-events`, and select `timestamp` as the time field. Save the data
+view, then open **Discover** and select it to inspect indexed Lighthouse
+events. Events appear after the asynchronous Elasticsearch indexing step; the
+PostgreSQL record remains canonical.
+
 ## Configuration
 
-JWT variables are validated at startup: `JWT_ALGORITHM` must be `HS256`,
-`HS384`, or `HS512`; `ACCESS_TOKEN_EXPIRE_MINUTES` must be an integer from 1
-through 1440. Event-ingestion rate limiting is IP-based and defaults to
-`120/minute`. Set `EVENT_INGEST_RATE_LIMIT_PER_MINUTE` to a positive integer to
-change it. For a trusted benchmark environment, choose a limit high enough for
-the requested workload (for example, `12000` for 10,000 events in a minute).
-Keep normal-use limits in place outside controlled tests.
-
-The application also supports the following optional pipeline settings. Values
-shown are the defaults; all integer settings must be positive. The outbox lease
-must exceed the network-operation timeout.
-
-| Variable | Default | Purpose |
-|---|---:|---|
-| `EVENT_MAX_ATTEMPTS` | `5` | Maximum event processing attempts |
-| `EVENT_RETRY_BASE_SECONDS` | `5` | Initial event retry delay |
-| `EVENT_RETRY_MAX_SECONDS` | `300` | Maximum event backoff delay |
-| `EVENT_PROCESSING_LEASE_SECONDS` | `300` | Event processing lease duration |
-| `OUTBOX_MAX_ATTEMPTS` | `10` | Maximum outbox delivery attempts |
-| `OUTBOX_RETRY_BASE_SECONDS` | `5` | Initial outbox retry delay |
-| `OUTBOX_RETRY_MAX_SECONDS` | `300` | Maximum outbox backoff delay |
-| `OUTBOX_LEASE_SECONDS` | `120` | Outbox claim lease duration |
-| `OUTBOX_NETWORK_TIMEOUT_SECONDS` | `30` | Maximum individual outbox network operation |
-| `OUTBOX_BATCH_SIZE` | `100` | Maximum rows dispatched per run |
-| `OUTBOX_DISPATCH_CONCURRENCY` | `8` | Maximum concurrent independent side effects |
-| `RECOVERY_BATCH_SIZE` | `100` | Maximum stale records recovered per run |
-| `PROCESS_EVENT_RECONCILIATION_GRACE_SECONDS` | `600` | Minimum time a dispatched processing task may remain unclaimed before its outbox row is re-armed |
+See the [configuration reference](docs/CONFIGURATION.md) for required and
+optional backend, service, authentication, pipeline, collector, frontend, and
+integration-test variables, including their defaults and consumers. Keep
+secrets in local environment configuration; do not put credentials in Vite
+variables.
 
 ## API overview
 
-Except for registration, login, and health/metrics endpoints, HTTP APIs require
-`Authorization: Bearer <access-token>`. Login accepts form-encoded
-`username` and `password`. Event and alert reads are scoped to the authenticated
-user; an event or alert belonging to another user is returned as not found.
-Elasticsearch search is also filtered by the authenticated user's ID.
+Registration and login are public. The health and metrics endpoints do not
+require JWT authentication. Normal protected HTTP endpoints require
+`Authorization: Bearer <access-token>`; event ingestion also accepts the
+configured `X-Lighthouse-Ingestion-Token` collector credential. Login accepts
+form-encoded `username` and `password`. Event and alert reads are scoped to the
+authenticated user; an event or alert belonging to another user is returned
+as not found. Elasticsearch search is also filtered by the authenticated
+user's ID.
 
 | Method | Path | Purpose / access |
 |---|---|---|
 | `POST` | `/auth/register` | Register a user |
 | `POST` | `/auth/login` | Exchange form credentials for an access token |
-| `POST` | `/events/ingest` | Authenticated event ingestion |
-| `GET` | `/events` | List the caller's events; optional severity, source, time-range, and pagination filters |
+| `POST` | `/auth/ws-ticket` | JWT-authenticated request for a short-lived WebSocket ticket |
+| `POST` | `/events/ingest` | JWT-authenticated event ingestion or configured Fluent Bit collector ingestion |
+| `GET` | `/events` | List the caller's events; optional severity, source, time range, and pagination (`skip` >= 0, `limit` 1–100; default 20) |
 | `GET` | `/events/search` | Search the caller's indexed events in Elasticsearch; optional `q`, severity, and limit |
 | `GET` | `/events/{event_id}` | Retrieve one of the caller's events |
-| `GET` | `/alerts` | List the caller's alerts |
+| `GET` | `/alerts` | List the caller's alerts with pagination (`skip` >= 0, `limit` 1–100; default 20) |
 | `GET` | `/alerts/stats` | Caller-scoped alert counts |
 | `GET` | `/alerts/{alert_id}` | Retrieve one of the caller's alerts |
 | `PATCH` | `/alerts/{alert_id}/resolve` | Resolve one of the caller's alerts |
@@ -230,10 +329,15 @@ Elasticsearch search is also filtered by the authenticated user's ID.
 | `POST` | `/admin/dead-letters/events/{event_id}/redrive` | Administrator-only event redrive |
 | `POST` | `/admin/dead-letters/outbox/{outbox_id}/redrive` | Administrator-only outbox-message redrive |
 
-WebSockets require the same bearer token in the `Authorization` header; tokens
-are not accepted in query parameters. The readiness endpoint does not prove a
-Celery worker is alive or processing work. It checks only PostgreSQL, Redis,
-and Elasticsearch.
+For WebSockets, send a normal access JWT in the `Authorization: Bearer` header;
+access JWTs are not accepted as query-parameter credentials. Browser clients
+can instead call `POST /auth/ws-ticket` with JWT authentication and pass the
+returned opaque ticket in the WebSocket `ticket` query parameter. A ticket
+expires after 30 seconds and is consumed once; it is not an access JWT.
+Collector ownership is selected by the server-configured
+`FLUENT_BIT_INGEST_USER_ID`, never by a request-body user ID. The readiness
+endpoint does not prove a Celery worker is alive or processing work. It checks
+only PostgreSQL, Redis, and Elasticsearch.
 
 Dead-letter endpoints require an authenticated user whose `is_admin` database
 flag is true. There is no public endpoint for granting administrator access.
@@ -316,10 +420,8 @@ to `/ws/alerts` using `LIGHTHOUSE_TOKEN`; optionally set
 `end_to_end=...ms` log analyzer was removed because current end-to-end
 processing and outbox percentiles are measured from persisted benchmark data.
 
-Prometheus scrapes API metrics at `/metrics` and the Celery worker's internal
-`/metrics` endpoint on port `8001`. The worker endpoint is container-network
-only. Grafana provisions its Prometheus datasource and the Lighthouse Event
-Pipeline dashboard from `grafana/provisioning/` and `grafana/dashboards/`.
+Prometheus and Grafana endpoints, exact scrape targets, dashboard URL, and
+monitoring limitations are documented in [Prometheus and Grafana](#prometheus-and-grafana).
 Metric labels use bounded state or pipeline names and do not contain user or
 event identifiers.
 
@@ -328,14 +430,38 @@ event identifiers.
 ### Dead-letter inspection and redrive
 
 Only users with `users.is_admin = true` can access the administrator
-dead-letter endpoints. New accounts are not administrators. Set administrator
-status only through a trusted operator process, after verifying the intended
-account. For example, an operator with trusted database access can grant the
-flag after checking the target:
+dead-letter endpoints. New accounts are not administrators. The repository
+provides no seed command or public grant endpoint; the supported local
+bootstrap is a trusted operator updating the database after verifying the
+intended account. Use the configured Compose PostgreSQL credentials to open a
+local database session:
+
+```bash
+docker compose exec db sh -lc 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+In that session, start a transaction and verify the account:
 
 ```sql
-UPDATE users SET is_admin = TRUE WHERE username = 'operator-account';
+BEGIN;
+SELECT id, username, is_admin
+FROM users
+WHERE username = 'operator-account'
+FOR UPDATE;
 ```
+
+Only after verifying the selected row, run the update in the same session:
+
+```sql
+UPDATE users
+SET is_admin = TRUE
+WHERE username = 'operator-account'
+RETURNING id, username, is_admin;
+```
+
+Confirm the returned row is the intended account, then issue `COMMIT` in the
+same session. If it is not, issue `ROLLBACK` instead. Do not grant
+administrator status to an unverified account.
 
 The inspection response includes identifiers, state, attempt counts, and
 sanitized failure text, and omits event payloads and tenant identifiers.
@@ -366,10 +492,21 @@ Grafana.
 
 Apply migrations explicitly with `docker compose exec api alembic upgrade
 head`. Before a deployment migration, take a database backup and verify a
-restore using a disposable database. Do not treat `alembic downgrade -1` as a
-data-preserving rollback: the Stage 5 downgrade removes the redrive audit table
-and cumulative attempt column. Backup/restore procedures have not been
-validated against production data.
+restore using a disposable database. The current Alembic head is
+`f31a9b74c2e8_add_event_metadata_and_ingestion_key`. From that head,
+`alembic downgrade -1` runs its downgrade and drops the `events.metadata` and
+`events.idempotency_key` columns and the per-user idempotency unique index.
+Any metadata or idempotency keys stored in those columns are lost.
+
+Downgrading one revision further runs
+`a6c41d8e2f90_add_event_redrive_audit`'s downgrade. It drops the
+`event_redrives` table and its audit records, the `events.processing_attempts_total`
+column and its check constraint, and the `users.is_admin` column. These schema
+changes discard event metadata, idempotency data, redrive history, cumulative
+attempt history, and administrator assignments; a downgrade cannot reconstruct
+them. Back up the database before downgrading, and verify any restore against
+a disposable database. Backup/restore procedures have not been validated
+against production data.
 
 For a local Compose database, a backup can be created with:
 

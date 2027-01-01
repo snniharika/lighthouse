@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime
 from datetime import timezone
 import importlib
+import hashlib
 import json
 import os
 import sys
@@ -41,6 +42,7 @@ def _load_modules():
         "app.es_client",
         "app.tasks",
         "app.routers.events",
+        "app.routers.auth",
         "app.routers.websocket",
         "app.dependencies",
         "app.celery_app",
@@ -56,8 +58,9 @@ def _load_modules():
         models = importlib.import_module("app.models.models")
         ws = importlib.import_module("app.routers.websocket")
         events = importlib.import_module("app.routers.events")
+        auth_router = importlib.import_module("app.routers.auth")
         tasks = importlib.import_module("app.tasks")
-    return constants, auth, models, ws, events, tasks
+    return constants, auth, models, ws, events, auth_router, tasks
 
 
 class _FakeWebSocket:
@@ -127,9 +130,20 @@ class _FakeRedis:
         self._pubsub = pubsub or _FakePubSub()
         self.published = []
         self.closed = False
+        self.values = {}
 
     def pubsub(self):
         return self._pubsub
+
+    async def set(self, key, value, ex=None, nx=False):
+        if nx and key in self.values:
+            return None
+        self.values[key] = value
+        self.ttl = ex
+        return True
+
+    async def getdel(self, key):
+        return self.values.pop(key, None)
 
     async def publish(self, channel: str, message: str):
         self.published.append((channel, message))
@@ -146,6 +160,7 @@ class TestWebSocketAuthAndTenantIsolation(unittest.TestCase):
             self.models,
             self.ws,
             self.events,
+            self.auth_router,
             self.tasks,
         ) = _load_modules()
         self.user_a = types.SimpleNamespace(id=1, username="alice")
@@ -238,6 +253,79 @@ class TestWebSocketAuthAndTenantIsolation(unittest.TestCase):
                 ws_obj = _FakeWebSocket(headers={"Authorization": f"Bearer {valid}"})
                 fake_db = self._run_ws_rejection(fn, ws_obj, user_lookup_result=None)
                 fake_db.close.assert_called_once()
+
+    def test_websocket_ticket_requires_auth_and_expires_after_one_use(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.include_router(self.auth_router.router)
+        client = TestClient(app)
+        self.assertEqual(client.post("/auth/ws-ticket").status_code, 401)
+
+        app.dependency_overrides[self.auth_router.get_current_user] = (
+            lambda: self.user_a
+        )
+        ticket_store = _FakeRedis()
+        with patch.object(self.auth_router, "get_redis", return_value=ticket_store):
+            response = client.post("/auth/ws-ticket")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.json()["expires_in"], 30)
+        self.assertEqual(ticket_store.ttl, 30)
+        self.assertEqual(len(response.json()["ticket"]), 43)
+        self.assertEqual(len(ticket_store.values), 1)
+        self.assertNotIn(response.json()["ticket"], ticket_store.values)
+        self.assertTrue(all(len(key) == 81 for key in ticket_store.values))
+
+    def test_websocket_ticket_is_single_use_and_subscribes_only_to_owner(self):
+        ticket = "single-use-ticket"
+        key = "websocket-ticket:" + hashlib.sha256(
+            ticket.encode("utf-8")
+        ).hexdigest()
+        fake_redis = _FakeRedis(
+            _FakePubSub(
+                messages=[
+                    {"type": "message", "data": '{"id": 4, "user_id": 1}'}
+                ],
+                listen_error=WebSocketDisconnect(),
+            )
+        )
+        fake_redis.values[key] = self.user_a.username
+
+        first_socket = _FakeWebSocket(query_params={"ticket": ticket})
+        with patch.object(
+            self.ws, "SessionLocal", return_value=MagicMock()
+        ), patch.object(
+            self.ws, "get_user_by_username", return_value=self.user_a
+        ), patch.object(
+            self.ws, "get_redis", return_value=fake_redis
+        ):
+            asyncio.run(self.ws.websocket_stream(first_socket))
+
+        self.assertTrue(first_socket.accepted)
+        self.assertEqual(first_socket.sent_texts, ['{"id": 4, "user_id": 1}'])
+        self.assertEqual(fake_redis._pubsub.subscribed_channels, ["events:user:1"])
+        self.assertNotIn(key, fake_redis.values)
+
+        second_socket = _FakeWebSocket(query_params={"ticket": ticket})
+        with patch.object(
+            self.ws, "get_redis", return_value=fake_redis
+        ):
+            asyncio.run(self.ws.websocket_stream(second_socket))
+        self.assertFalse(second_socket.accepted)
+        self.assertEqual(second_socket.close_code, 1008)
+        self.assertEqual(fake_redis._pubsub.subscribed_channels, ["events:user:1"])
+
+    def test_expired_websocket_ticket_is_rejected(self):
+        socket = _FakeWebSocket(query_params={"ticket": "expired-ticket"})
+        fake_redis = _FakeRedis()
+        with patch.object(self.ws, "get_redis", return_value=fake_redis):
+            asyncio.run(self.ws.websocket_alerts(socket))
+        self.assertFalse(socket.accepted)
+        self.assertEqual(socket.close_code, 1008)
+        self.assertEqual(fake_redis._pubsub.subscribed_channels, [])
 
     # --- Per-user subscriptions & cross-user isolation ---
 

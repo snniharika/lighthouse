@@ -16,7 +16,11 @@ logger = logging.getLogger(__name__)
 
 EVENTS_ACCEPTED = Counter(
     "lighthouse_events_accepted_total",
-    "Events committed by the ingestion endpoint.",
+    "Event records accepted by ingestion, including idempotent replays.",
+)
+INGESTION_AUTH_FAILURES = Counter(
+    "lighthouse_ingestion_auth_failures_total",
+    "Invalid or missing credentials rejected by event ingestion.",
 )
 EVENTS_PROCESSED = Counter(
     "lighthouse_events_processed_total",

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 from collections.abc import Callable
 
@@ -106,11 +107,47 @@ def _authenticate_websocket(websocket: WebSocket) -> int | None:
         db.close()
 
 
+async def _authenticate_ticket(ticket: str) -> int | None:
+    ticket_key = "websocket-ticket:" + hashlib.sha256(
+        ticket.encode("utf-8")
+    ).hexdigest()
+    redis = None
+    try:
+        redis = get_redis()
+        username = await redis.getdel(ticket_key)
+    except Exception:
+        logger.exception("WebSocket ticket authentication failed")
+        return None
+    finally:
+        if redis is not None:
+            try:
+                await redis.aclose()
+            except Exception:
+                logger.warning("Failed to close Redis client after ticket lookup")
+
+    if not isinstance(username, str) or not username:
+        return None
+
+    db = SessionLocal()
+    try:
+        user = get_user_by_username(db, username)
+        if user is None:
+            logger.warning("WebSocket ticket subject no longer exists")
+            return None
+        return user.id
+    finally:
+        db.close()
+
+
 async def _stream_user_channel(
     websocket: WebSocket,
     channel_builder: Callable[[int], str],
 ) -> None:
-    user_id = _authenticate_websocket(websocket)
+    ticket = websocket.query_params.get("ticket")
+    if ticket is None:
+        user_id = _authenticate_websocket(websocket)
+    else:
+        user_id = await _authenticate_ticket(ticket)
     if user_id is None:
         await websocket.close(code=WS_POLICY_VIOLATION_CODE)
         return
