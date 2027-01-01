@@ -52,6 +52,10 @@ file in the build context; do not put credentials or tokens in that file.
 Register an account, then submit events from the Events page. Alerts are
 created asynchronously by the backend's existing workers and detection rules.
 Search results are limited to events that have been indexed by Elasticsearch.
+The Alerts page supports combined type, severity, open/resolved, and date-range
+filters. Changing filters resets pagination; clearing filters restores the
+unfiltered list. New real-time alerts refresh the active filtered page without
+changing its selected filters.
 
 ## Production build and container
 

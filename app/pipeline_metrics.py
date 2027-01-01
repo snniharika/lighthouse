@@ -22,6 +22,18 @@ INGESTION_AUTH_FAILURES = Counter(
     "lighthouse_ingestion_auth_failures_total",
     "Invalid or missing credentials rejected by event ingestion.",
 )
+API_ABUSE_REQUESTS = Counter(
+    "lighthouse_api_abuse_requests_observed_total",
+    "Authenticated API-key requests observed by the abuse detector.",
+)
+API_ABUSE_THRESHOLD_VIOLATIONS = Counter(
+    "lighthouse_api_abuse_threshold_violations_total",
+    "API-key request bursts that crossed the abuse threshold.",
+)
+API_ABUSE_ALERTS_GENERATED = Counter(
+    "lighthouse_api_abuse_alerts_generated_total",
+    "API abuse alerts successfully persisted.",
+)
 EVENTS_PROCESSED = Counter(
     "lighthouse_events_processed_total",
     "Events successfully processed.",

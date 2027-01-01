@@ -14,9 +14,14 @@ provisioning, observability endpoints, and the Compose security boundary.
 
 | Variable | Required / default | Purpose and consumer | Secret? |
 |---|---|---|---|
-| `CORS_ALLOWED_ORIGINS` | Optional; empty when unset | Comma-separated values passed to FastAPI's CORS allowlist. For a separate frontend origin, use exact scheme/host origins; the application does not reject a wildcard value. | No |
+| `CORS_ALLOWED_ORIGINS` | Optional; empty when unset | Comma-separated values passed to FastAPI's CORS allowlist. For a separate frontend origin, use exact scheme/host origins; the application does not reject a wildcard value. The current middleware allows `GET`, `POST`, `PATCH`, and `OPTIONS` with `Authorization` and `Content-Type` headers; cross-origin `DELETE` requests are not allowed by its current method list. | No |
 | `PROMETHEUS_MULTIPROC_DIR` | Optional; unset by the application. Compose sets `/var/run/lighthouse-prometheus` for the worker. | Prometheus multiprocess directory. The Celery worker starts its metrics HTTP server only when this is set. Consumed by the backend worker and set in `docker-compose.yml`. | No |
 | `PROMETHEUS_WORKER_PORT` | Optional; `8001` | Port for the Celery worker metrics HTTP server. Consumed by the backend worker; Compose exposes port `8001` only inside its network. Changing it also requires matching the Compose `expose` port and Prometheus scrape target. | No |
+
+Docker Compose does not define custom Prometheus or Grafana environment
+variables, credentials, or service-authentication settings. Grafana provisions
+its Prometheus datasource and dashboard from the mounted files under
+`grafana/provisioning/` and `grafana/dashboards/`.
 
 ## B. PostgreSQL and Redis
 
@@ -26,10 +31,24 @@ provisioning, observability endpoints, and the Compose security boundary.
 | `POSTGRES_USER` | Set for the supplied Compose setup; `.env.example` example: `lighthouse_example_user`. No Lighthouse application default. | Passed through `.env` to the PostgreSQL container for database initialization. | No |
 | `POSTGRES_PASSWORD` | Required for the supplied local PostgreSQL setup; no project default. `.env.example` contains a replacement placeholder. | Passed through `.env` to the PostgreSQL container. Must match the password in `DATABASE_URL`. | Yes |
 | `POSTGRES_DB` | Set for the supplied Compose setup; `.env.example` example: `lighthouse`. No Lighthouse application default. | Initial database name for the PostgreSQL container; keep it consistent with `DATABASE_URL`. | No |
-| `REDIS_URL` | Required by the backend Redis client; no application default. `.env.example` example: `redis://redis:6379/0`. | Redis connection used for Celery and Redis operations by the API and workers. | Potentially; treat as sensitive if it contains credentials. |
+| `REDIS_URL` | Required by the API Redis client; no application default. `.env.example` example: `redis://redis:6379/0`. | Redis connection used for Celery and Redis operations by the API and workers. Celery alone has a `redis://localhost:6379` fallback, but the API Redis client requires this variable, so configure it for the stack. | Potentially; treat as sensitive if it contains credentials. |
 
-The `POSTGRES_*` variables configure the Compose PostgreSQL container; they do
-not configure the separate integration-test database on port `5433`.
+The `POSTGRES_*` variables configure the regular Compose PostgreSQL container;
+they do not configure the separate integration-test database. The regular
+database is published on host port `5432`; the dedicated integration-test
+container is published on host port `5433` and has its own volume and
+credentials. Inside the Compose network, applications use service names such
+as `db`, `redis`, and `elasticsearch`. Host-side tools use `localhost:5432`
+for the regular database and `localhost:5433` only for integration tests.
+
+The Compose stack health-checks PostgreSQL, Redis, Elasticsearch, the API
+readiness endpoint, the worker metrics endpoint, Kibana, Prometheus, and
+Grafana. API and worker startup waits for PostgreSQL, Redis, and Elasticsearch;
+Beat waits for PostgreSQL and Redis; Flower waits for Redis and a healthy
+worker; Kibana waits for Elasticsearch; Prometheus waits for the API and
+worker; Grafana waits for Prometheus. Apply database changes explicitly with
+`docker compose exec api alembic upgrade head`; Compose does not migrate the
+database automatically.
 
 ## C. Elasticsearch
 
@@ -51,6 +70,20 @@ environment variable.
 
 Generate `JWT_SECRET_KEY` locally, keep it in `.env`, and never commit or put
 it in a `VITE_*` variable.
+
+User API keys are provisioned and revoked through the JWT-protected
+`/auth/api-keys` endpoints; they are not environment variables. Lighthouse
+stores only a SHA-256 hash of each generated high-entropy key and shows the
+plaintext only in the create response.
+Login attempts reaching authentication are recorded without usernames or
+passwords. The source IP is the direct ASGI connection address; forwarded
+headers are not trusted. If a reverse proxy is used, explicitly configure the
+ASGI server's trusted proxy addresses and restrict direct access to the API.
+The login route is limited to 15 requests per minute per IP, allowing its
+brute-force rule to receive 11 validated failures in the 60-second detection
+window. Rate-limited requests do not reach authentication and are not
+recorded. No new environment variables were added for login detection or
+alert filters.
 
 ## E. Event processing and recovery
 
@@ -105,6 +138,10 @@ credentials, access tokens, or other secrets.
 | `VITE_PROMETHEUS_URL` | Optional; `http://localhost:9090` | Prometheus link used by the Observability page. | No; browser-visible. |
 | `VITE_KIBANA_URL` | Optional; `http://localhost:5601` | Kibana link used by the Observability page. | No; browser-visible. |
 
+`VITE_API_BASE_URL=/api` works with the Vite development proxy and the supplied
+Nginx configuration. For a separate browser-to-API origin, configure an
+absolute API URL and set the backend `CORS_ALLOWED_ORIGINS` accordingly.
+
 Set overrides in `frontend/.env` for Vite development or in the Vite build
 environment. For the supplied frontend Dockerfile, which declares only the
 `VITE_API_BASE_URL` build argument, see the build-time override notes in the
@@ -126,3 +163,47 @@ The README's integration-test instructions provision the separate PostgreSQL
 container, set these variables without echoing the database password, and give
 the targeted and complete test commands. The suite does not use or delete the
 normal Compose development database.
+
+`tests/test_api_abuse.py` can optionally exercise the Redis Lua script using
+`LIGHTHOUSE_TEST_REDIS_URL`. It is skipped when unset. Point it at a disposable
+test Redis instance; the test uses unique key names and deletes only its own
+keys. The PostgreSQL pipeline suite defaults Redis and Elasticsearch to the
+local URLs shown above and requires the explicit PostgreSQL URL.
+
+## I. Fluent Bit host-service variables
+
+These are read by the host Fluent Bit configuration and are not application
+environment-variable settings. The guide stores them in a dedicated,
+root-readable systemd environment file rather than sourcing the entire
+Lighthouse `.env`.
+
+| Variable | Required / default | Purpose | Secret? |
+|---|---|---|---|
+| `LIGHTHOUSE_API_HOST` | Required by the supplied Fluent Bit config; no default. Local guide uses `127.0.0.1`. | Hostname/IP of the Lighthouse API as seen by the host collector. | No |
+| `LIGHTHOUSE_API_PORT` | Required by the supplied Fluent Bit config; no default. Local guide uses `8000`. | Host-published API port. | No |
+| `FLUENT_BIT_INGEST_TOKEN` | Required by the supplied Fluent Bit HTTP output; no default. | Must match the backend collector token. | Yes |
+
+`FLUENT_BIT_INGEST_USER_ID` is configured only for the backend and assigns
+ownership server-side; it is not sent by Fluent Bit.
+
+## J. Test, simulator, and benchmark tools
+
+These variables are consumed only by the named development/test tools. Do not
+add benchmark credentials to committed files.
+
+| Variable | Required / default | Consumer and purpose |
+|---|---|---|
+| `LIGHTHOUSE_API_BASE_URL` | Optional; `http://localhost:8000` | API-abuse simulator base URL. |
+| `LIGHTHOUSE_API_KEY` | Required by the simulator; no default. | API key sent in the bearer authorization header; never printed. |
+| `LIGHTHOUSE_BENCHMARK_URL` | Optional; `http://localhost:8000` | Ingestion, pipeline, and search benchmark API base URL. |
+| `LIGHTHOUSE_BENCHMARK_USERNAME` / `LIGHTHOUSE_BENCHMARK_PASSWORD` | Required by benchmark scripts; no defaults. | Disposable benchmark account credentials used to obtain a JWT; the password is secret. |
+| `LIGHTHOUSE_BENCHMARK_EVENTS` | Optional; `10000` for ingestion benchmark, `100` for pipeline benchmark. | Number of events submitted by the selected benchmark. |
+| `LIGHTHOUSE_BENCHMARK_CONCURRENCY` | Optional; `5`. | Concurrent benchmark HTTP requests. |
+| `LIGHTHOUSE_BENCHMARK_COMPLETION_TIMEOUT` | Optional; `60` seconds. | Pipeline benchmark completion wait. |
+| `LIGHTHOUSE_BENCHMARK_DATABASE_URL` | Required for persisted-state pipeline measurements; no default. | Host-side SQLAlchemy URL to the same disposable PostgreSQL database used by the API; contains credentials and must be kept secret. |
+| `LIGHTHOUSE_SEARCH_BENCHMARK_ITERATIONS` | Optional; `100`. | Search benchmark repetitions. |
+| `LIGHTHOUSE_TOKEN` | Required by `benchmarks/debug_alert_ws.py`; no default. | Secret JWT access token used by the manual WebSocket debug client. |
+| `LIGHTHOUSE_WS_URL` | Optional; `ws://localhost:8000/ws/alerts`. | WebSocket URL for the manual debug client. |
+
+API-abuse threshold and window are constants (`100` and `10` seconds) in the
+application; there are no environment variables to configure them.

@@ -1,6 +1,7 @@
 import unittest
 
 from app import pipeline_metrics
+from prometheus_client import generate_latest
 
 
 class TestPipelineMetrics(unittest.TestCase):
@@ -17,6 +18,9 @@ class TestPipelineMetrics(unittest.TestCase):
     def test_pipeline_counters_have_no_user_or_event_labels(self):
         counters = (
             pipeline_metrics.EVENTS_ACCEPTED,
+            pipeline_metrics.API_ABUSE_REQUESTS,
+            pipeline_metrics.API_ABUSE_THRESHOLD_VIOLATIONS,
+            pipeline_metrics.API_ABUSE_ALERTS_GENERATED,
             pipeline_metrics.EVENTS_PROCESSED,
             pipeline_metrics.EVENTS_FAILED,
             pipeline_metrics.EVENTS_DEAD_LETTERED,
@@ -65,6 +69,16 @@ class TestPipelineMetrics(unittest.TestCase):
             ),
             processing_before + 1,
         )
+
+    def test_api_abuse_metrics_are_exposed_without_labels(self):
+        exposition = generate_latest().decode("utf-8")
+        for name in (
+            "lighthouse_api_abuse_requests_observed_total",
+            "lighthouse_api_abuse_threshold_violations_total",
+            "lighthouse_api_abuse_alerts_generated_total",
+        ):
+            with self.subTest(metric=name):
+                self.assertIn(name, exposition)
 
 
 if __name__ == "__main__":

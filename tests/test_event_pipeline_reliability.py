@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -752,6 +753,50 @@ class TestEventPipelineReliability(unittest.TestCase):
             {f"events:user:{self.user.id}", f"alerts:user:{self.user.id}"},
         )
         self.assertTrue(fake_redis.closed)
+
+    def test_eventless_api_abuse_outbox_publishes_alert_without_loading_event(self):
+        alert = self.models.Alert(
+            user_id=self.user.id,
+            alert_type=self.models.AlertType.API_ABUSE,
+            severity=self.models.AlertSeverity.HIGH,
+            source_identifier="api-key:credential-id",
+            description="101 requests within 10 seconds",
+        )
+        self.db.add(alert)
+        self.db.flush()
+        message = self.models.OutboxMessage(
+            event_id=None,
+            alert_id=alert.id,
+            kind="PUBLISH_ALERT",
+            dedupe_key="api-abuse:credential-id:alert:1:publish",
+        )
+        self.db.add(message)
+        self.db.commit()
+        claim = {
+            "id": message.id,
+            "event_id": None,
+            "alert_id": alert.id,
+            "kind": "PUBLISH_ALERT",
+            "claim_token": "claim-token",
+        }
+
+        with patch.object(
+            self.tasks,
+            "_load_alert",
+            return_value=(self.user.id, {"id": alert.id}),
+        ) as load_alert, patch.object(
+            self.tasks,
+            "_renew_outbox_lease",
+            return_value=True,
+        ), patch.object(
+            self.tasks,
+            "_publish_alert_payload",
+            new_callable=AsyncMock,
+        ) as publish_alert:
+            self.assertTrue(self.tasks._dispatch_outbox_claim(claim))
+
+        load_alert.assert_called_once_with(alert.id)
+        publish_alert.assert_awaited_once_with(self.user.id, {"id": alert.id})
 
     def test_migration_is_reversible_and_follows_current_head(self):
         spec = importlib.util.spec_from_file_location(

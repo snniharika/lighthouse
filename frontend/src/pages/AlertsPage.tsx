@@ -1,61 +1,94 @@
 import { Bell, Check, CheckCircle2, Clock3, ShieldAlert } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { Card, EmptyState, ErrorNotice, LoadingState, PageHeading, SeverityBadge, Toast } from "../components/ui";
+import { Button, Card, EmptyState, ErrorNotice, FormField, LoadingState, PageHeading, SelectField, SeverityBadge, Toast } from "../components/ui";
 import { useRealtime } from "../contexts/RealtimeContext";
 import { api, formatApiError } from "../lib/api";
-import type { AlertRecord, AlertStats } from "../types";
+import type { AlertFilters, AlertRecord, AlertStats } from "../types";
 
 const ALERT_PAGE_SIZE = 50;
 
 export function AlertsPage() {
   const [alerts, setAlerts] = useState<AlertRecord[]>([]);
   const [stats, setStats] = useState<AlertStats | null>(null);
+  const [filters, setFilters] = useState<AlertFilters>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
   const [resolving, setResolving] = useState<number | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMore, setHasMore] = useState(false);
+  const [refreshVersion, setRefreshVersion] = useState(0);
+  const requestSequence = useRef(0);
   const { latestAlert } = useRealtime();
 
-  const load = useCallback(async () => {
-    setError("");
-    try {
-      const [rows, summary] = await Promise.all([
-        api.alerts(0, ALERT_PAGE_SIZE),
-        api.alertStats(),
-      ]);
-      setAlerts(rows);
-      setHasMore(rows.length === ALERT_PAGE_SIZE);
-      setStats(summary);
-    } catch (err) {
-      setError(formatApiError(err));
-    } finally {
-      setLoading(false);
-    }
+  const load = useCallback(() => {
+    setRefreshVersion((version) => version + 1);
   }, []);
 
+  useEffect(() => {
+    const requestId = ++requestSequence.current;
+    const controller = new AbortController();
+    setError("");
+    setLoading(true);
+    Promise.all([
+      api.alerts(0, ALERT_PAGE_SIZE, filters, controller.signal),
+      api.alertStats(),
+    ])
+      .then(([rows, summary]) => {
+        if (requestId !== requestSequence.current) return;
+        setAlerts(rows);
+        setHasMore(rows.length === ALERT_PAGE_SIZE);
+        setStats(summary);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || requestId !== requestSequence.current) return;
+        setError(formatApiError(err));
+      })
+      .finally(() => {
+        if (requestId === requestSequence.current) setLoading(false);
+      });
+
+    return () => {
+      controller.abort();
+      if (requestId === requestSequence.current) requestSequence.current += 1;
+    };
+  }, [filters, latestAlert?.id, refreshVersion]);
+
   async function loadMore() {
+    const requestId = requestSequence.current;
     setLoadingMore(true);
     setError("");
     try {
-      const rows = await api.alerts(alerts.length, ALERT_PAGE_SIZE);
+      const rows = await api.alerts(alerts.length, ALERT_PAGE_SIZE, filters);
+      if (requestId !== requestSequence.current) return;
       setAlerts((current) => [...current, ...rows]);
       setHasMore(rows.length === ALERT_PAGE_SIZE);
     } catch (err) {
-      setError(formatApiError(err));
+      if (requestId === requestSequence.current) setError(formatApiError(err));
     } finally {
-      setLoadingMore(false);
+      if (requestId === requestSequence.current) setLoadingMore(false);
     }
   }
 
-  useEffect(() => {
-    void load();
-  }, [load]);
-  useEffect(() => {
-    if (latestAlert) void load();
-  }, [latestAlert?.id, load]);
+  function updateFilter<K extends keyof AlertFilters>(
+    key: K,
+    value: AlertFilters[K],
+  ) {
+    requestSequence.current += 1;
+    setAlerts([]);
+    setHasMore(false);
+    setLoading(true);
+    setFilters((current) => ({ ...current, [key]: value }));
+  }
+
+  function clearFilters() {
+    requestSequence.current += 1;
+    setAlerts([]);
+    setHasMore(false);
+    setLoading(true);
+    setFilters({});
+  }
 
   async function resolve(id: number) {
     setResolving(id);
@@ -63,14 +96,8 @@ export function AlertsPage() {
     setFeedback("");
     try {
       await api.resolveAlert(id);
-      setAlerts((current) =>
-        current.map((alert) =>
-          alert.id === id ? { ...alert, resolved: true } : alert,
-        ),
-      );
-      const summary = await api.alertStats();
-      setStats(summary);
       setFeedback("Alert marked as resolved.");
+      setRefreshVersion((version) => version + 1);
     } catch (err) {
       setError(formatApiError(err));
     } finally {
@@ -93,6 +120,60 @@ export function AlertsPage() {
         <StatCard label="High severity" value={stats?.high_severity_alerts ?? 0} icon={<Bell size={18} />} tone="blue" />
         <StatCard label="Critical severity" value={stats?.critical_severity_alerts ?? 0} icon={<ShieldAlert size={18} />} tone="sand" />
       </div>
+      <Card className="mb-5 p-4 sm:p-5">
+        <div className="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+          <SelectField
+            label="Alert type"
+            value={filters.alert_type || ""}
+            onChange={(event) => updateFilter("alert_type", event.target.value as AlertFilters["alert_type"])}
+          >
+            <option value="">All types</option>
+            <option value="BRUTE_FORCE">Brute force</option>
+            <option value="API_ABUSE">API abuse</option>
+            <option value="SUSPICIOUS_AUTH">Suspicious authentication</option>
+          </SelectField>
+          <SelectField
+            label="Severity"
+            value={filters.severity || ""}
+            onChange={(event) => updateFilter("severity", event.target.value as AlertFilters["severity"])}
+          >
+            <option value="">All severities</option>
+            {["LOW", "MEDIUM", "HIGH", "CRITICAL"].map((value) => (
+              <option key={value} value={value}>{value}</option>
+            ))}
+          </SelectField>
+          <SelectField
+            label="Status"
+            value={filters.status || ""}
+            onChange={(event) => updateFilter("status", event.target.value as AlertFilters["status"])}
+          >
+            <option value="">All statuses</option>
+            <option value="OPEN">Open</option>
+            <option value="RESOLVED">Resolved</option>
+          </SelectField>
+          <FormField
+            label="Created on or after"
+            type="date"
+            value={filters.start_date || ""}
+            onChange={(event) => updateFilter("start_date", event.target.value)}
+          />
+          <FormField
+            label="Created on or before"
+            type="date"
+            value={filters.end_date || ""}
+            onChange={(event) => updateFilter("end_date", event.target.value)}
+          />
+          <Button
+            type="button"
+            variant="secondary"
+            className="w-full"
+            disabled={!Object.values(filters).some(Boolean)}
+            onClick={clearFilters}
+          >
+            Clear filters
+          </Button>
+        </div>
+      </Card>
       <Card className="overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line p-5 sm:px-6">
           <div>
@@ -109,8 +190,10 @@ export function AlertsPage() {
           <LoadingState label="Loading alerts..." />
         ) : error ? null : alerts.length === 0 ? (
           <EmptyState
-            title="No alerts to review"
-            description="Alerts are created when background detection rules identify a security pattern in your events."
+            title={Object.values(filters).some(Boolean) ? "No matching alerts" : "No alerts to review"}
+            description={Object.values(filters).some(Boolean)
+              ? "Try changing or clearing the selected filters."
+              : "Alerts are created when background detection rules identify a security pattern in your events."}
             icon={<CheckCircle2 size={20} />}
           />
         ) : (

@@ -240,24 +240,26 @@ class TestAlertOwnershipAndDetection(unittest.TestCase):
         bob_event = self._add_events(self.user_b.id, "shared-gw", "failed_login", 1)
         self.assertIsNone(self.rules.check_brute_force(self.db, bob_event))
 
-        # User A hits 10 -> alert created for User A.
+        # Ten failures are below the requirement; the eleventh triggers.
         alice_10th = self._add_events(self.user_a.id, "shared-gw", "failed_login", 1)
-        alice_alert = self.rules.check_brute_force(self.db, alice_10th)
+        self.assertIsNone(self.rules.check_brute_force(self.db, alice_10th))
+        alice_11th = self._add_events(self.user_a.id, "shared-gw", "failed_login", 1)
+        alice_alert = self.rules.check_brute_force(self.db, alice_11th)
         self.assertIsNotNone(alice_alert)
         self.assertEqual(alice_alert.user_id, self.user_a.id)
         self.assertEqual(alice_alert.alert_type, self.models.AlertType.BRUTE_FORCE)
 
         # Deduplicated re-evaluation for User A returns None.
-        self.assertIsNone(self.rules.check_brute_force(self.db, alice_10th))
+        self.assertIsNone(self.rules.check_brute_force(self.db, alice_11th))
 
-        # User B adds 9 more (total 10 for User B) -> User A's open alert does NOT suppress User B.
-        bob_10th = self._add_events(self.user_b.id, "shared-gw", "failed_login", 9)
-        bob_alert = self.rules.check_brute_force(self.db, bob_10th)
+        # User B reaches eleven independently; User A's alert does not suppress it.
+        bob_11th = self._add_events(self.user_b.id, "shared-gw", "failed_login", 10)
+        bob_alert = self.rules.check_brute_force(self.db, bob_11th)
         self.assertIsNotNone(bob_alert)
         self.assertEqual(bob_alert.user_id, self.user_b.id)
 
     def test_existing_duplicate_open_alerts_do_not_create_another(self):
-        self._add_events(self.user_a.id, "duplicate-src", "failed_login", 10)
+        self._add_events(self.user_a.id, "duplicate-src", "failed_login", 11)
         self.db.add_all(
             [
                 self.models.Alert(
@@ -304,34 +306,21 @@ class TestAlertOwnershipAndDetection(unittest.TestCase):
         # Deduplication prevents returning existing alert again.
         self.assertIsNone(self.rules.check_suspicious_auth(self.db, alice_success))
 
-    def test_api_abuse_isolated_by_user(self):
-        self._add_events(self.user_a.id, "shared-api", "req", 99)
-        bob_event = self._add_events(self.user_b.id, "shared-api", "req", 1)
-        self.assertIsNone(self.rules.check_api_abuse(self.db, bob_event))
-
-        alice_100th = self._add_events(self.user_a.id, "shared-api", "req", 1)
-        alice_alert = self.rules.check_api_abuse(self.db, alice_100th)
-        self.assertIsNotNone(alice_alert)
-        self.assertEqual(alice_alert.user_id, self.user_a.id)
-        self.assertEqual(alice_alert.alert_type, self.models.AlertType.API_ABUSE)
-
-        self.assertIsNone(self.rules.check_api_abuse(self.db, alice_100th))
-
     def test_run_all_rules_returns_only_newly_created_alerts(self):
         created_bf = self.models.Alert(id=1, user_id=self.user_a.id)
-        created_api = self.models.Alert(id=2, user_id=self.user_a.id)
+        created_suspicious = self.models.Alert(id=2, user_id=self.user_a.id)
         event = types.SimpleNamespace(user_id=self.user_a.id)
 
         with patch.object(
             self.rules, "check_brute_force", return_value=created_bf
         ), patch.object(
-            self.rules, "check_suspicious_auth", return_value=None
-        ), patch.object(
-            self.rules, "check_api_abuse", return_value=created_api
+            self.rules,
+            "check_suspicious_auth",
+            return_value=created_suspicious,
         ):
             result = self.rules.run_all_rules(self.db, event)
 
-        self.assertEqual(result, [created_bf, created_api])
+        self.assertEqual(result, [created_bf, created_suspicious])
 
     # --- CRUD & API authorization ---
 

@@ -191,6 +191,42 @@ class TestAdminDeadLetters(unittest.TestCase):
         self.assertEqual(audit.outbox_message_id, publish_message.id)
         self.assertEqual(audit.prior_outbox_attempts, 4)
 
+    def test_eventless_api_alert_outbox_redrive_is_audited(self):
+        alert = self.models.Alert(
+            user_id=self.user.id,
+            alert_type=self.models.AlertType.API_ABUSE,
+            severity=self.models.AlertSeverity.HIGH,
+            source_identifier="api-key:credential-id",
+            description="101 requests within 10 seconds",
+        )
+        self.db.add(alert)
+        self.db.flush()
+        message = self.models.OutboxMessage(
+            event_id=None,
+            alert_id=alert.id,
+            kind="PUBLISH_ALERT",
+            dedupe_key="api-abuse:credential-id:alert:1:publish",
+            status="DEAD_LETTER",
+            attempt_count=4,
+        )
+        self.db.add(message)
+        self.db.commit()
+
+        result = self.admin_crud.redrive_dead_letter_outbox(
+            self.db,
+            message.id,
+            self.operator.id,
+            self.operator.username,
+        )
+
+        self.assertEqual(result.status, "PENDING")
+        self.assertEqual(result.attempt_count, 0)
+        audit = self.db.query(self.models.EventRedrive).one()
+        self.assertIsNone(audit.event_id)
+        self.assertEqual(audit.outbox_message_id, message.id)
+        self.assertEqual(audit.prior_processing_attempts, 0)
+        self.assertEqual(audit.prior_outbox_attempts, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

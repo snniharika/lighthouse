@@ -395,7 +395,7 @@ class TestFluentBitIngestion(unittest.TestCase):
                 metadata={"event_type": "ssh_authentication_failure"},
                 idempotency_key=f"failure-{attempt}",
             )
-            for attempt in range(10)
+            for attempt in range(11)
         ]
 
         alerts = self.detection.run_all_rules(self.db, events[-1])

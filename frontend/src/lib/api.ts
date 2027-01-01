@@ -1,5 +1,6 @@
 import type {
   AlertRecord,
+  AlertFilters,
   AlertStats,
   EventFilters,
   EventInput,
@@ -171,9 +172,20 @@ export const api = {
     if (severity) params.set("severity", severity);
     return request<EventSearchResponse>(`/events/search?${params}`);
   },
-  alerts: (skip = 0, limit = 20) => {
+  alerts: (
+    skip = 0,
+    limit = 20,
+    filters: AlertFilters = {},
+    signal?: AbortSignal,
+  ) => {
     const params = new URLSearchParams({ skip: String(skip), limit: String(limit) });
-    return request<AlertRecord[]>(`/alerts?${params}`);
+    Object.entries(filters).forEach(([key, value]) => {
+      if (value) params.set(key, value);
+    });
+    return request<AlertRecord[]>(
+      `/alerts?${params}`,
+      { signal },
+    );
   },
   alertStats: () => request<AlertStats>("/alerts/stats"),
   resolveAlert: (id: number) =>

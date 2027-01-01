@@ -21,8 +21,10 @@ from app.detection.rules import run_all_rules
 from app.es_client import index_event
 from app.models.models import Alert
 from app.models.models import AlertSeverity
+from app.models.models import AuthenticationAttempt
 from app.models.models import Event
 from app.models.models import OutboxMessage
+from app.models.models import User
 from app.pipeline_metrics import ELASTICSEARCH_INDEX_FAILURES
 from app.pipeline_metrics import EVENT_PROCESSING_DURATION
 from app.pipeline_metrics import EVENTS_DEAD_LETTERED
@@ -63,6 +65,7 @@ from app.reliability import OUTBOX_RETRY_BASE_SECONDS
 from app.reliability import OUTBOX_RETRY_MAX_SECONDS
 from app.reliability import PROCESS_EVENT_RECONCILIATION_GRACE_SECONDS
 from app.reliability import PROCESS_EVENT
+from app.reliability import PROCESS_AUTH_ATTEMPT
 from app.reliability import PUBLISH_ALERT
 from app.reliability import PUBLISH_EVENT
 from app.reliability import RECOVERY_BATCH_SIZE
@@ -422,6 +425,9 @@ def _claim_outbox_batch(limit: int) -> list[dict]:
                     "id": message.id,
                     "event_id": message.event_id,
                     "alert_id": message.alert_id,
+                    "authentication_attempt_id": (
+                        message.authentication_attempt_id
+                    ),
                     "kind": message.kind,
                     "attempt_count": message.attempt_count,
                     "claim_token": token,
@@ -447,13 +453,63 @@ def _load_event_payload(event_id: int) -> dict:
         db.close()
 
 
-def _load_alert(alert_id: int) -> tuple[int, dict]:
+def _load_alert(alert_id: int) -> tuple[int | None, dict]:
     db = SessionLocal()
     try:
         alert = db.query(Alert).filter(Alert.id == alert_id).first()
-        if alert is None or alert.user_id is None:
+        if alert is None:
             raise LookupError(f"Alert {alert_id} is unavailable for publication")
         return alert.user_id, _alert_payload(alert)
+    finally:
+        db.close()
+
+
+def _load_admin_user_ids() -> list[int]:
+    db = SessionLocal()
+    try:
+        return [
+            user_id
+            for (user_id,) in db.query(User.id)
+            .filter(User.is_admin.is_(True))
+            .order_by(User.id)
+            .all()
+        ]
+    finally:
+        db.close()
+
+
+def _process_authentication_attempt(attempt_id: int) -> None:
+    from app.detection.rules import check_authentication_attempt
+
+    db = SessionLocal()
+    try:
+        attempt = (
+            db.query(AuthenticationAttempt)
+            .filter(AuthenticationAttempt.id == attempt_id)
+            .first()
+        )
+        if attempt is None:
+            raise LookupError(
+                f"Authentication attempt {attempt_id} no longer exists"
+            )
+
+        alert = check_authentication_attempt(db, attempt, commit=False)
+        if alert is not None:
+            db.flush()
+            db.add(
+                OutboxMessage(
+                    alert_id=alert.id,
+                    kind=PUBLISH_ALERT,
+                    dedupe_key=(
+                        f"authentication-attempt:{attempt.id}:"
+                        f"alert:{alert.id}:publish"
+                    ),
+                )
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 
@@ -491,6 +547,8 @@ def _dispatch_outbox_claim(claim: dict) -> bool:
     event_id = claim["event_id"]
     if kind == PROCESS_EVENT:
         payload = None
+    elif kind == PROCESS_AUTH_ATTEMPT:
+        payload = None
     elif kind == INDEX_EVENT:
         payload = _load_event_payload(event_id)
     elif kind == PUBLISH_EVENT:
@@ -505,6 +563,8 @@ def _dispatch_outbox_claim(claim: dict) -> bool:
 
     if kind == PROCESS_EVENT:
         process_event.apply_async(args=[event_id], retry=False)
+    elif kind == PROCESS_AUTH_ATTEMPT:
+        _process_authentication_attempt(claim["authentication_attempt_id"])
     elif kind == INDEX_EVENT:
         try:
             index_event(event_id=event_id, event_data=payload)
@@ -514,7 +574,11 @@ def _dispatch_outbox_claim(claim: dict) -> bool:
     elif kind == PUBLISH_EVENT:
         asyncio.run(_publish_event_payload(payload))
     else:
-        asyncio.run(_publish_alert_payload(user_id, payload))
+        if user_id is None:
+            for admin_user_id in _load_admin_user_ids():
+                asyncio.run(_publish_alert_payload(admin_user_id, payload))
+        else:
+            asyncio.run(_publish_alert_payload(user_id, payload))
     return True
 
 
