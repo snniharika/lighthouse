@@ -22,7 +22,8 @@ frontend, and integration-test environment variables.
 
 - JWT access tokens with password hashing and validation of expiry and claims.
 - Authenticated event ingestion and user-scoped event list, lookup, and search.
-- Rule-based brute-force, suspicious-authentication, and API-abuse detection.
+- Brute-force and suspicious-authentication event rules, plus API-key request
+  abuse detection.
 - User-owned alerts with user-scoped listing, statistics, lookup, and resolution.
 - Transactional outbox dispatch, processing leases, retry/backoff, recovery, and
   dead-letter handling.
@@ -34,6 +35,63 @@ frontend, and integration-test environment variables.
 - API and worker Prometheus metrics, with provisioned Grafana dashboard and
   Prometheus datasource.
 - Docker Compose development stack, including Flower, Kibana, and monitoring.
+
+## API-key abuse detection
+
+Users can create API keys with `POST /auth/api-keys` using a JWT, list key
+metadata with `GET /auth/api-keys`, and revoke a key with
+`DELETE /auth/api-keys/{key_id}`. A new key is shown only in the create
+response; Lighthouse stores only its SHA-256 hash. Send it as
+`Authorization: Bearer <api-key>`. Existing JWTs and the configured Fluent Bit
+credential keep their current behavior, but only active API keys are request
+counting identities.
+
+After an API key successfully authenticates to a protected HTTP endpoint,
+Lighthouse tracks that request in a Redis sorted set for that key. An atomic
+Lua script removes entries at or before the 10-second cutoff, adds the current
+request, and detects the 101st request in the sliding window across workers.
+Health checks, metrics, WebSockets, unauthenticated requests, invalid
+credentials, JWT requests, and collector-authenticated requests are not
+counted. Security event records are not used as request proxies.
+
+The crossing request creates one HIGH-severity, user-owned `API_ABUSE` alert
+for that API key's abuse episode. The alert and an eventless `PUBLISH_ALERT`
+outbox intent commit together, so normal outbox retry and user-channel alert
+delivery apply without creating a synthetic event. Subsequent requests in the
+same episode do not duplicate an unresolved alert. A new alert can be created
+after traffic falls below the threshold and a later burst crosses it again.
+If Redis is unavailable, the request continues (fail-open); Lighthouse logs a
+sanitized warning and API-abuse counting is temporarily unavailable.
+
+The API exposes `lighthouse_api_abuse_requests_observed_total`,
+`lighthouse_api_abuse_threshold_violations_total`, and
+`lighthouse_api_abuse_alerts_generated_total`. These counters have no
+credential, user, or IP labels. Automated unit tests run with:
+
+```bash
+.venv/bin/python -m pytest -q tests/test_api_abuse.py
+```
+
+The test uses isolated in-memory Redis behavior by default. To additionally
+exercise the Lua script against Redis, set `LIGHTHOUSE_TEST_REDIS_URL` to the
+local test Redis database `redis://127.0.0.1:6379/15`; the integration test
+uses a unique credential scope and deletes only its two own keys.
+
+For a controlled read-only traffic simulation against an environment where
+you have permission to test, create an API key and provide it without putting
+it in command history:
+
+```bash
+read -rsp "Lighthouse API key: " LIGHTHOUSE_API_KEY
+printf '\n'
+export LIGHTHOUSE_API_KEY
+export LIGHTHOUSE_API_BASE_URL=http://localhost:8000
+.venv/bin/python benchmarks/simulate_api_abuse.py --requests 101 --window-seconds 10
+unset LIGHTHOUSE_API_KEY
+```
+
+The script sends authenticated `GET /events` requests only and prints request
+and response-status totals, never the key. Request count must exceed 100.
 
 ## Technology
 
@@ -300,17 +358,20 @@ variables.
 
 Registration and login are public. The health and metrics endpoints do not
 require JWT authentication. Normal protected HTTP endpoints require
-`Authorization: Bearer <access-token>`; event ingestion also accepts the
-configured `X-Lighthouse-Ingestion-Token` collector credential. Login accepts
-form-encoded `username` and `password`. Event and alert reads are scoped to the
-authenticated user; an event or alert belonging to another user is returned
-as not found. Elasticsearch search is also filtered by the authenticated
-user's ID.
+`Authorization: Bearer <access-token>` or an active user-owned API key; event
+ingestion also accepts the configured `X-Lighthouse-Ingestion-Token` collector
+credential. Login accepts form-encoded `username` and `password`. Event and
+alert reads are scoped to the authenticated user; an event or alert belonging
+to another user is returned as not found. Elasticsearch search is also
+filtered by the authenticated user's ID.
 
 | Method | Path | Purpose / access |
 |---|---|---|
 | `POST` | `/auth/register` | Register a user |
 | `POST` | `/auth/login` | Exchange form credentials for an access token |
+| `POST` | `/auth/api-keys` | JWT-authenticated API-key creation; returns the new key once |
+| `GET` | `/auth/api-keys` | JWT-authenticated list of caller-owned key metadata |
+| `DELETE` | `/auth/api-keys/{key_id}` | JWT-authenticated revocation of a caller-owned key |
 | `POST` | `/auth/ws-ticket` | JWT-authenticated request for a short-lived WebSocket ticket |
 | `POST` | `/events/ingest` | JWT-authenticated event ingestion or configured Fluent Bit collector ingestion |
 | `GET` | `/events` | List the caller's events; optional severity, source, time range, and pagination (`skip` >= 0, `limit` 1–100; default 20) |

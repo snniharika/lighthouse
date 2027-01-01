@@ -12,10 +12,12 @@ from sqlalchemy import Boolean
 from sqlalchemy import Enum
 from sqlalchemy import CheckConstraint
 from sqlalchemy import Index
+from sqlalchemy import UniqueConstraint
 from sqlalchemy import func
 from app.database import Base
 
 import enum
+from uuid import uuid4
 
 class User(Base):
     __tablename__ = "users"
@@ -65,6 +67,11 @@ class User(Base):
 
     alerts: Mapped[list["Alert"]] = relationship(
         back_populates="user",
+    )
+
+    api_keys: Mapped[list["APIKey"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
     )
 
 
@@ -200,6 +207,53 @@ class Event(Base):
         ),
     )
 
+
+class APIKey(Base):
+    __tablename__ = "api_keys"
+
+    id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid4()),
+    )
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id"),
+        nullable=False,
+        index=True,
+    )
+
+    name: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
+    key_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    user: Mapped["User"] = relationship(
+        back_populates="api_keys",
+    )
+
+    __table_args__ = (
+        UniqueConstraint("key_hash", name="uq_api_keys_key_hash"),
+    )
+
+
 class AlertSeverity(str, enum.Enum):
     LOW = "LOW"
     MEDIUM = "MEDIUM"
@@ -276,10 +330,10 @@ class OutboxMessage(Base):
         primary_key=True,
     )
 
-    event_id: Mapped[int] = mapped_column(
+    event_id: Mapped[int | None] = mapped_column(
         ForeignKey("events.id", ondelete="CASCADE"),
         index=True,
-        nullable=False,
+        nullable=True,
     )
 
     alert_id: Mapped[int | None] = mapped_column(
@@ -361,6 +415,11 @@ class OutboxMessage(Base):
             "attempt_count >= 0",
             name="ck_outbox_messages_attempt_count",
         ),
+        CheckConstraint(
+            "event_id IS NOT NULL OR "
+            "(kind = 'PUBLISH_ALERT' AND alert_id IS NOT NULL)",
+            name="ck_outbox_messages_event_or_alert",
+        ),
         Index(
             "ix_outbox_messages_available",
             "status",
@@ -379,9 +438,9 @@ class EventRedrive(Base):
     __tablename__ = "event_redrives"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    event_id: Mapped[int] = mapped_column(
+    event_id: Mapped[int | None] = mapped_column(
         ForeignKey("events.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
     )
     outbox_message_id: Mapped[int | None] = mapped_column(
         ForeignKey("outbox_messages.id", ondelete="SET NULL"),
@@ -417,6 +476,10 @@ class EventRedrive(Base):
         CheckConstraint(
             "prior_outbox_attempts >= 0",
             name="ck_event_redrives_outbox_attempts",
+        ),
+        CheckConstraint(
+            "event_id IS NOT NULL OR outbox_message_id IS NOT NULL",
+            name="ck_event_redrives_event_or_outbox",
         ),
         Index("ix_event_redrives_event_id", "event_id"),
     )

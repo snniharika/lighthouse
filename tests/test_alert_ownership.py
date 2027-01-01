@@ -304,34 +304,21 @@ class TestAlertOwnershipAndDetection(unittest.TestCase):
         # Deduplication prevents returning existing alert again.
         self.assertIsNone(self.rules.check_suspicious_auth(self.db, alice_success))
 
-    def test_api_abuse_isolated_by_user(self):
-        self._add_events(self.user_a.id, "shared-api", "req", 99)
-        bob_event = self._add_events(self.user_b.id, "shared-api", "req", 1)
-        self.assertIsNone(self.rules.check_api_abuse(self.db, bob_event))
-
-        alice_100th = self._add_events(self.user_a.id, "shared-api", "req", 1)
-        alice_alert = self.rules.check_api_abuse(self.db, alice_100th)
-        self.assertIsNotNone(alice_alert)
-        self.assertEqual(alice_alert.user_id, self.user_a.id)
-        self.assertEqual(alice_alert.alert_type, self.models.AlertType.API_ABUSE)
-
-        self.assertIsNone(self.rules.check_api_abuse(self.db, alice_100th))
-
     def test_run_all_rules_returns_only_newly_created_alerts(self):
         created_bf = self.models.Alert(id=1, user_id=self.user_a.id)
-        created_api = self.models.Alert(id=2, user_id=self.user_a.id)
+        created_suspicious = self.models.Alert(id=2, user_id=self.user_a.id)
         event = types.SimpleNamespace(user_id=self.user_a.id)
 
         with patch.object(
             self.rules, "check_brute_force", return_value=created_bf
         ), patch.object(
-            self.rules, "check_suspicious_auth", return_value=None
-        ), patch.object(
-            self.rules, "check_api_abuse", return_value=created_api
+            self.rules,
+            "check_suspicious_auth",
+            return_value=created_suspicious,
         ):
             result = self.rules.run_all_rules(self.db, event)
 
-        self.assertEqual(result, [created_bf, created_api])
+        self.assertEqual(result, [created_bf, created_suspicious])
 
     # --- CRUD & API authorization ---
 

@@ -96,6 +96,7 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
             "app.database",
             "app.models.models",
             "app.reliability",
+            "app.api_abuse",
             "app.crud.events",
             "app.crud.alerts",
             "app.detection.rules",
@@ -113,6 +114,7 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
             cls.models = importlib.import_module("app.models.models")
             cls.crud_events = importlib.import_module("app.crud.events")
             cls.tasks = importlib.import_module("app.tasks")
+            cls.api_abuse = importlib.import_module("app.api_abuse")
 
         cls.models.Base.metadata.create_all(cls.engine)
         cls.Session = sessionmaker(bind=cls.engine, autoflush=False)
@@ -176,6 +178,7 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
         self.db.execute(delete(self.models.OutboxMessage))
         self.db.execute(delete(self.models.Alert))
         self.db.execute(delete(self.models.Event))
+        self.db.execute(delete(self.models.APIKey))
         self.db.execute(delete(self.models.User))
         self.db.commit()
         self.user = self.models.User(
@@ -197,6 +200,72 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
             severity="HIGH",
             message="test event",
             user_id=self.user.id,
+        )
+
+    def test_concurrent_api_abuse_persistence_creates_one_alert_and_outbox(self):
+        api_key = self.models.APIKey(
+            user_id=self.user.id,
+            name="concurrent integration test",
+            key_hash=uuid4().hex + uuid4().hex,
+        )
+        self.db.add(api_key)
+        self.db.commit()
+        credential_id = api_key.id
+        barrier = threading.Barrier(8)
+
+        def persist_alert():
+            barrier.wait(timeout=10)
+            return self.api_abuse._persist_api_abuse_alert(
+                self.user.id,
+                credential_id,
+                101,
+            )
+
+        with patch.object(
+            self.api_abuse,
+            "SessionLocal",
+            self.Session,
+        ), ThreadPoolExecutor(max_workers=8) as executor:
+            results = list(executor.map(lambda _: persist_alert(), range(8)))
+
+        self.assertEqual(sum(results), 1)
+        alerts = (
+            self.db.query(self.models.Alert)
+            .filter_by(
+                user_id=self.user.id,
+                alert_type=self.models.AlertType.API_ABUSE,
+                source_identifier=f"api-key:{credential_id}",
+                resolved=False,
+            )
+            .all()
+        )
+        self.assertEqual(len(alerts), 1)
+        outbox = (
+            self.db.query(self.models.OutboxMessage)
+            .filter_by(alert_id=alerts[0].id, kind="PUBLISH_ALERT")
+            .one()
+        )
+        self.assertIsNone(outbox.event_id)
+
+        alerts[0].resolved = True
+        self.db.commit()
+        self.assertTrue(
+            self.api_abuse._persist_api_abuse_alert(
+                self.user.id,
+                credential_id,
+                101,
+            )
+        )
+        self.assertEqual(
+            self.db.query(self.models.Alert)
+            .filter_by(
+                user_id=self.user.id,
+                alert_type=self.models.AlertType.API_ABUSE,
+                source_identifier=f"api-key:{credential_id}",
+                resolved=False,
+            )
+            .count(),
+            1,
         )
 
     def _mark_outbox_dispatched(self, event_id, kind):

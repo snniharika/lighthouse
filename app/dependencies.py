@@ -6,13 +6,19 @@ import os
 from fastapi import Depends
 from fastapi import Header
 from fastapi import HTTPException
+from fastapi import Request
 from fastapi import status
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.security import HTTPBearer
 from fastapi.security import OAuth2PasswordBearer
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
+from app.api_abuse import observe_api_key_request
 from app.auth_utils import verify_access_token
+from app.crud.api_keys import API_KEY_PREFIX
+from app.crud.api_keys import get_active_api_key_by_hash
+from app.crud.api_keys import hash_api_key
 from app.crud.user import get_user_by_id
 from app.crud.user import get_user_by_username
 from app.database import SessionLocal
@@ -70,7 +76,8 @@ def _collector_configuration() -> tuple[str | None, int | None]:
 FLUENT_BIT_INGEST_TOKEN, FLUENT_BIT_INGEST_USER_ID = _collector_configuration()
 
 
-def get_event_ingestion_user(
+async def get_event_ingestion_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(
         ingestion_bearer_scheme
     ),
@@ -93,31 +100,49 @@ def get_event_ingestion_user(
             logger.warning("Collector authentication failed")
             raise _credentials_exception()
 
-        user = get_user_by_id(db, FLUENT_BIT_INGEST_USER_ID)
+        user = await run_in_threadpool(
+            get_user_by_id,
+            db,
+            FLUENT_BIT_INGEST_USER_ID,
+        )
         if user is None:
             logger.error("Configured Fluent Bit owner does not exist")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Collector identity is unavailable",
             )
+        request.state.auth_credential_type = "collector"
         return user
 
     if credentials is None:
         INGESTION_AUTH_FAILURES.inc()
         raise _credentials_exception()
-    return get_current_user(token=credentials.credentials, db=db)
+    return await _authenticate_and_track(
+        token=credentials.credentials,
+        db=db,
+        request=request,
+    )
 
 
-# Depending on get_current_user means JWT validation, user lookup, and
-# authentication all run before the route executes.
-def get_current_user(
-    token: str = Depends(
-        oauth2_scheme
-    ),
-    db: Session = Depends(
-        get_db
-    ),
+def _get_authenticated_user(
+    token: str,
+    db: Session,
+    request: Request,
 ):
+    if token.startswith(API_KEY_PREFIX):
+        api_key = get_active_api_key_by_hash(db, hash_api_key(token))
+        if api_key is None:
+            raise _credentials_exception()
+        user = get_user_by_id(db, api_key.user_id)
+        if user is None:
+            raise _credentials_exception()
+        request.state.auth_credential_type = "api_key"
+        request.state.api_abuse_context = {
+            "user_id": user.id,
+            "credential_id": api_key.id,
+        }
+        return user
+
     username = verify_access_token(
         token
     )
@@ -134,7 +159,52 @@ def get_current_user(
         logger.warning("Authentication failed: subject no longer exists")
         raise _credentials_exception()
 
+    request.state.auth_credential_type = "jwt"
     return user
+
+
+async def _authenticate_and_track(
+    token: str,
+    db: Session,
+    request: Request,
+):
+    user = await run_in_threadpool(
+        _get_authenticated_user,
+        token,
+        db,
+        request,
+    )
+    context = getattr(request.state, "api_abuse_context", None)
+    if context is not None:
+        await observe_api_key_request(
+            user_id=context["user_id"],
+            credential_id=context["credential_id"],
+        )
+    return user
+
+
+async def get_current_user(
+    request: Request,
+    token: str = Depends(oauth2_scheme),
+    db: Session = Depends(get_db),
+):
+    return await _authenticate_and_track(
+        token=token,
+        db=db,
+        request=request,
+    )
+
+
+def get_current_jwt_user(
+    request: Request,
+    current_user=Depends(get_current_user),
+):
+    if getattr(request.state, "auth_credential_type", "jwt") != "jwt":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="API keys cannot manage API credentials",
+        )
+    return current_user
 
 
 def get_current_admin(current_user=Depends(get_current_user)):

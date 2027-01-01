@@ -62,10 +62,17 @@ from PostgreSQL; a deleted account cannot continue using an otherwise valid
 token.
 
 Registration and login are public. Normal protected HTTP endpoints require a
-valid bearer JWT. The health checks (`/health/ready`, `/health/redis`) and
-metrics endpoint (`/metrics`) do not require JWT authentication. Event
-ingestion is the exception among protected application operations: it accepts
-either a bearer JWT or the configured collector credential described below.
+valid bearer JWT or a user-owned API key. The health checks
+(`/health/ready`, `/health/redis`) and metrics endpoint (`/metrics`) do not
+require user authentication. Event ingestion also accepts the configured
+collector credential described below.
+
+API keys are provisioned and revoked through JWT-protected
+`/auth/api-keys` endpoints. Keys have 256 bits of randomness, are returned
+only once, and are stored as SHA-256 hashes. Key IDs identify credentials in
+database records and alert source identifiers; plaintext keys and hashes are
+not sent to Redis, logs, metrics, or normal API responses. API keys use the
+existing bearer header and do not alter JWT verification or frontend login.
 
 `POST /events/ingest` also accepts a dedicated
 `X-Lighthouse-Ingestion-Token` credential when both
@@ -87,6 +94,48 @@ For either authentication path, Lighthouse confirms the current user in a
 short-lived database session before subscribing to Redis. Missing, invalid,
 expired, malformed, replayed, or deleted-user credentials are rejected before
 the socket subscribes.
+
+Only successfully authenticated API-key requests to protected HTTP routes
+enter the API-abuse detector. JWT and collector traffic, invalid credentials,
+health checks, metrics, and WebSocket connections are excluded.
+
+## 3a. API request abuse detection
+
+The detector observes real authenticated HTTP requests rather than event
+records. A Redis sorted set is maintained per API-key ID; a Lua script uses
+Redis server time, prunes timestamps at or before the 10-second cutoff, adds
+the current request, and returns the atomic count. A second expiring Redis key
+marks the active abuse episode. The 101st request strictly exceeds the
+threshold of 100, crossing the threshold once per episode. Redis key names use
+a SHA-256 digest of the non-secret credential ID, never the API key.
+
+When a new episode crosses the threshold, Lighthouse creates one HIGH
+`API_ABUSE` alert owned by the API key's user. The source identifier contains
+the opaque key ID, and the description includes the observed count and window.
+An unresolved-alert check is serialized with the existing PostgreSQL
+transaction-scoped advisory-lock mechanism. The alert and its
+`PUBLISH_ALERT` outbox row commit together; the event foreign key is nullable
+only for this eventless alert publication. Existing event processing continues
+to create event-backed outbox rows unchanged. After the Redis window drains
+below 101, a later crossing can create another alert after the earlier alert
+has been resolved.
+
+Redis request counts and episode markers expire automatically. If Redis is
+unavailable, authenticated requests continue and the detector logs a
+sanitized warning; request counting and threshold detection are unavailable
+until Redis recovers. This is intentionally fail-open and can miss abuse during
+an outage. The Redis sorted set is bounded to the active 10-second request
+history, with a short expiry margin.
+
+Automated threshold, credential-isolation, revocation, sliding-window,
+concurrency, JWT, and event-ingestion tests are in
+`tests/test_api_abuse.py`. Run them with
+`.venv/bin/python -m pytest -q tests/test_api_abuse.py`. The
+`benchmarks/simulate_api_abuse.py` tool sends configurable authenticated
+read-only `GET /events` traffic; set `LIGHTHOUSE_API_KEY` and optionally
+`LIGHTHOUSE_API_BASE_URL`, then run
+`.venv/bin/python benchmarks/simulate_api_abuse.py --requests 101 --window-seconds 10`.
+It does not write or delete user data.
 
 ## 4. Tenant isolation
 
@@ -323,8 +372,14 @@ separately from the current processing-attempt counter.
 The API exposes FastAPI HTTP metrics and pipeline metrics at `/metrics`.
 Workers expose aggregate Prometheus metrics on internal port `8001`, scraped
 over the Compose network. Metrics cover accepted/processed events, processing
-latency, outbox dispatch, retries, recovery, dead letters, and external
-dependency failures. Invalid or missing event-ingestion credentials increment
+latency, outbox dispatch, retries, recovery, dead letters, external dependency
+failures, and API-key abuse detection. The unlabeled
+`lighthouse_api_abuse_requests_observed_total`,
+`lighthouse_api_abuse_threshold_violations_total`, and
+`lighthouse_api_abuse_alerts_generated_total` counters report requests seen,
+threshold crossings, and persisted alerts. They do not use credentials,
+usernames, IPs, or other high-cardinality labels. Invalid or missing
+event-ingestion credentials increment
 the bounded `lighthouse_ingestion_auth_failures_total` counter. FastAPI's
 request metrics also expose rejected and malformed HTTP requests without
 recording payload values. Labels are bounded state or pipeline names and do not
@@ -366,6 +421,7 @@ does not check Celery worker liveness or prove that queued work is progressing.
 | PostgreSQL unavailable | API persistence/health checks fail; database-backed work cannot be claimed or recorded |
 | Redis broker unavailable during task submission | Outbox dispatch fails and retries/dead-letters according to outbox policy |
 | Redis Pub/Sub unavailable | Publication outbox retries; clients have no durable replay |
+| Redis unavailable during API-abuse detection | Authenticated API-key requests continue; sanitized warnings are logged and abuse detection is temporarily unavailable |
 | Elasticsearch unavailable | Index outbox retries; PostgreSQL event remains canonical |
 | Worker fails after claiming an event | Event processing lease eventually expires and recovery retries/dead-letters |
 | Dispatcher exits with a claimed outbox row | Outbox lease expiry is recovered and the operation is retried/dead-lettered |

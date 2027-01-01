@@ -1,5 +1,6 @@
 from datetime import datetime
 from datetime import timezone
+import asyncio
 import importlib
 import os
 import sys
@@ -14,6 +15,7 @@ from jose import jwt
 TEST_SECRET = "K9x!mP2vQ7rT4wZ8bN1cF6hJ3kL5nR0s"  # 32-byte dummy test secret
 OTHER_SECRET = "Z1y@nQ4wM8eP2rU6tC9vB3xD7fG0jK5s"
 TEST_DATABASE_URL = "postgresql://testuser:testpass@db:5432/testdb"
+TEST_REDIS_URL = "redis://redis:6379/0"
 
 
 def _load_auth_utils(
@@ -34,8 +36,13 @@ def _load_auth_utils(
 
 
 def _load_dependencies(auth_utils_module):
-    env = {"DATABASE_URL": TEST_DATABASE_URL}
+    env = {
+        "DATABASE_URL": TEST_DATABASE_URL,
+        "REDIS_URL": TEST_REDIS_URL,
+    }
     sys.modules["app.auth_utils"] = auth_utils_module
+    sys.modules.pop("app.api_abuse", None)
+    sys.modules.pop("app.crud.api_keys", None)
     sys.modules.pop("app.database", None)
     sys.modules.pop("app.dependencies", None)
     with patch("dotenv.load_dotenv", return_value=False), patch.dict(
@@ -189,11 +196,19 @@ class TestJWTAuthHardening(unittest.TestCase):
     def test_dependencies_standardized_401_and_no_raw_token_in_logs(self):
         deps = _load_dependencies(self.auth)
         db = MagicMock()
+        request = MagicMock()
+        request.state = MagicMock()
 
         # Invalid token
         with self.assertLogs("app.auth_utils", level="WARNING") as cm:
             with self.assertRaises(HTTPException) as ctx:
-                deps.get_current_user(token="bad.token.value", db=db)
+                asyncio.run(
+                    deps.get_current_user(
+                        request=request,
+                        token="bad.token.value",
+                        db=db,
+                    )
+                )
 
         self.assertEqual(ctx.exception.status_code, 401)
         self.assertEqual(ctx.exception.detail, "Could not validate credentials")
@@ -205,7 +220,13 @@ class TestJWTAuthHardening(unittest.TestCase):
         with patch.object(deps, "get_user_by_username", return_value=None):
             with self.assertLogs("app.dependencies", level="WARNING") as cm:
                 with self.assertRaises(HTTPException) as ctx:
-                    deps.get_current_user(token=valid_token, db=db)
+                    asyncio.run(
+                        deps.get_current_user(
+                            request=request,
+                            token=valid_token,
+                            db=db,
+                        )
+                    )
 
         self.assertEqual(ctx.exception.status_code, 401)
         self.assertEqual(ctx.exception.detail, "Could not validate credentials")

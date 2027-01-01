@@ -9,6 +9,23 @@ from app.redis_client import get_redis
 import json
 
 from sqlalchemy import func
+from sqlalchemy import text
+
+
+def lock_unresolved_alert_key(
+    db: Session,
+    user_id: int,
+    alert_type: AlertType,
+    source_identifier: str,
+) -> None:
+    if db.get_bind().dialect.name != "postgresql":
+        return
+
+    key = f"{user_id}:{alert_type.value}:{source_identifier}"
+    db.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:alert_key, 0))"),
+        {"alert_key": key},
+    )
 
 def _validate_user_id(user_id: int) -> None:
     if not isinstance(user_id, int) or isinstance(user_id, bool):

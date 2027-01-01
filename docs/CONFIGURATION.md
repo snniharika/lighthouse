@@ -52,6 +52,11 @@ environment variable.
 Generate `JWT_SECRET_KEY` locally, keep it in `.env`, and never commit or put
 it in a `VITE_*` variable.
 
+User API keys are provisioned and revoked through the JWT-protected
+`/auth/api-keys` endpoints; they are not environment variables. Lighthouse
+stores only a SHA-256 hash of each generated high-entropy key and shows the
+plaintext only in the create response.
+
 ## E. Event processing and recovery
 
 All variables in this table are optional backend settings. Their defaults
