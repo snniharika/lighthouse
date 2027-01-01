@@ -161,6 +161,48 @@ python3.12 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
+### PostgreSQL event-pipeline integration tests
+
+The PostgreSQL pipeline integration suite exercises PostgreSQL, Redis, and
+Elasticsearch directly; it does not replace these integrations with mocks.
+Start the dedicated local test PostgreSQL database and the local Redis and
+Elasticsearch services before running it. The suite requires
+`lighthouse_stage3_review` as `lighthouse_user` on `127.0.0.1:5433`,
+Redis at `127.0.0.1:6379` database **15**, and Elasticsearch at
+`127.0.0.1:9200`.
+
+The test class creates a uniquely named PostgreSQL schema and drops only that
+schema during teardown. The real Celery subprocess receives a database URL
+whose `search_path` is that schema, and uses a unique Redis queue on database
+15. Redis Pub/Sub tests use unique user channels; the suite never flushes Redis.
+The Elasticsearch retry test writes to a uniquely named
+`lighthouse-test-events-*` index and removes only that index, leaving the
+application's `lighthouse-events` index untouched. No Docker volumes or
+databases are removed.
+
+Set the test database URL without placing the password in the command history,
+then run the suite:
+
+```bash
+read -rsp "Password for lighthouse_user: " LIGHTHOUSE_TEST_POSTGRES_PASSWORD
+printf '\n'
+export LIGHTHOUSE_TEST_POSTGRES_URL="$(
+  LIGHTHOUSE_TEST_POSTGRES_PASSWORD="$LIGHTHOUSE_TEST_POSTGRES_PASSWORD" \
+  .venv/bin/python -c 'import os; from sqlalchemy.engine import URL; print(URL.create("postgresql+psycopg2", username="lighthouse_user", password=os.environ["LIGHTHOUSE_TEST_POSTGRES_PASSWORD"], host="127.0.0.1", port=5433, database="lighthouse_stage3_review").render_as_string(hide_password=False))'
+)"
+unset LIGHTHOUSE_TEST_POSTGRES_PASSWORD
+export LIGHTHOUSE_TEST_REDIS_URL=redis://127.0.0.1:6379/15
+export LIGHTHOUSE_TEST_ELASTICSEARCH_URL=http://127.0.0.1:9200
+.venv/bin/python -m pytest -q tests/test_event_pipeline_postgres.py
+```
+
+The Redis and Elasticsearch URLs default to these local test endpoints, but
+setting them explicitly makes the integration configuration visible. The test
+setup rejects non-local services, a Redis database other than 15, and a
+PostgreSQL connection that does not match the test database, user, and port.
+To run the full Python suite with the same configuration, replace the final
+pytest path with `tests`.
+
 ### Local service URLs
 
 | Service | URL |

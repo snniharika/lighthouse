@@ -3,6 +3,7 @@ import importlib
 import json
 import multiprocessing
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import time
 import unittest
 from urllib.request import urlopen
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 from sqlalchemy import delete
 from datetime import datetime
 from datetime import timedelta
@@ -41,8 +43,9 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
     def setUpClass(cls):
         url = os.getenv("LIGHTHOUSE_TEST_POSTGRES_URL")
         if not url:
-            raise unittest.SkipTest(
-                "Set LIGHTHOUSE_TEST_POSTGRES_URL to a disposable PostgreSQL database"
+            raise RuntimeError(
+                "LIGHTHOUSE_TEST_POSTGRES_URL is required; see the PostgreSQL "
+                "event-pipeline test instructions in README.md"
             )
 
         parsed_url = make_url(url)
@@ -50,24 +53,29 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
             parsed_url.get_backend_name() != "postgresql"
             or parsed_url.database != "lighthouse_stage3_review"
             or parsed_url.host not in ("localhost", "127.0.0.1")
+            or parsed_url.port != 5433
+            or parsed_url.username != "lighthouse_user"
         ):
             raise RuntimeError(
                 "PostgreSQL integration tests require the local "
-                "lighthouse_stage3_review database"
+                "lighthouse_user connection to lighthouse_stage3_review on port 5433"
             )
+
+        cls._validate_redis_url()
+        cls._validate_elasticsearch_url()
 
         cls.schema = f"stage3_review_{uuid4().hex}"
         cls.admin_engine = create_engine(url)
         with cls.admin_engine.begin() as connection:
             connection.execute(text(f'CREATE SCHEMA "{cls.schema}"'))
 
-        cls.engine = create_engine(
-            url,
-            connect_args={"options": f"-csearch_path={cls.schema}"},
-        )
+        schema_database_url = make_url(url).update_query_dict(
+            {"options": f"-csearch_path={cls.schema}"}
+        ).render_as_string(hide_password=False)
+        cls.engine = create_engine(schema_database_url)
 
         env = {
-            "DATABASE_URL": url,
+            "DATABASE_URL": schema_database_url,
             "REDIS_URL": TEST_REDIS_URL,
             "ELASTICSEARCH_URL": TEST_ES_URL,
             "EVENT_MAX_ATTEMPTS": "5",
@@ -108,6 +116,47 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
 
         cls.models.Base.metadata.create_all(cls.engine)
         cls.Session = sessionmaker(bind=cls.engine, autoflush=False)
+        with cls.database.engine.connect() as connection:
+            current_schema = connection.execute(
+                text("SELECT current_schema()")
+            ).scalar_one()
+        if current_schema != cls.schema:
+            raise RuntimeError("PostgreSQL integration engine is not using its isolated schema")
+
+    @staticmethod
+    def _validate_redis_url():
+        try:
+            redis_url = urlsplit(TEST_REDIS_URL)
+            valid = (
+                redis_url.scheme == "redis"
+                and redis_url.hostname in ("localhost", "127.0.0.1")
+                and redis_url.port == 6379
+                and redis_url.path == "/15"
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RuntimeError(
+                "Redis integration tests require localhost:6379 database 15; "
+                "set LIGHTHOUSE_TEST_REDIS_URL accordingly"
+            )
+
+    @staticmethod
+    def _validate_elasticsearch_url():
+        try:
+            elasticsearch_url = urlsplit(TEST_ES_URL)
+            valid = (
+                elasticsearch_url.scheme in ("http", "https")
+                and elasticsearch_url.hostname in ("localhost", "127.0.0.1")
+                and (elasticsearch_url.port or 9200) == 9200
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise RuntimeError(
+                "Elasticsearch integration tests require localhost:9200; "
+                "set LIGHTHOUSE_TEST_ELASTICSEARCH_URL accordingly"
+            )
 
     @classmethod
     def tearDownClass(cls):
@@ -420,7 +469,7 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
         self._mark_outbox_dispatched(event.id, "PUBLISH_EVENT")
         unavailable_broker = Celery(
             "isolated-broker-failure",
-            broker="redis://127.0.0.1:1/0",
+            broker="redis://127.0.0.1:1/15",
         )
         unavailable_broker.conf.update(
             broker_connection_timeout=1,
@@ -452,10 +501,6 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
         self.assertEqual(row.attempt_count, 1)
         self.assertIsNotNone(row.last_error)
 
-    @unittest.skipUnless(
-        os.getenv("LIGHTHOUSE_TEST_REDIS_URL"),
-        "Set LIGHTHOUSE_TEST_REDIS_URL to enable disposable Redis integration tests",
-    )
     def test_redis_failure_retries_after_recovery_and_channels_are_isolated(self):
         import redis.asyncio as redis_async
 
@@ -465,7 +510,7 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
 
         def unavailable_redis(socket_timeout=None):
             return redis_async.from_url(
-                "redis://127.0.0.1:1/0",
+                "redis://127.0.0.1:1/15",
                 decode_responses=True,
                 socket_timeout=0.2,
             )
@@ -498,8 +543,10 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
             second = redis_async.from_url(TEST_REDIS_URL, decode_responses=True)
             first_sub = first.pubsub()
             second_sub = second.pubsub()
-            first_channel = self.tasks.user_event_channel(64001)
-            second_channel = self.tasks.user_event_channel(64002)
+            first_user_id = uuid4().int % 2_000_000_000 + 1
+            second_user_id = first_user_id + 1
+            first_channel = self.tasks.user_event_channel(first_user_id)
+            second_channel = self.tasks.user_event_channel(second_user_id)
             try:
                 await first_sub.subscribe(first_channel)
                 await second_sub.subscribe(second_channel)
@@ -511,7 +558,7 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
                     "severity": "LOW",
                     "message": "no sensitive data",
                     "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "user_id": 64001,
+                    "user_id": first_user_id,
                 }
                 await self.tasks._publish_event_payload(payload)
                 await self.tasks._publish_event_payload(payload)
@@ -539,66 +586,108 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
 
         asyncio.run(verify_user_channels())
 
-    @unittest.skipUnless(
-        os.getenv("LIGHTHOUSE_TEST_ELASTICSEARCH_URL"),
-        "Set LIGHTHOUSE_TEST_ELASTICSEARCH_URL to enable disposable Elasticsearch tests",
-    )
     def test_elasticsearch_failure_retries_and_duplicate_indexing_is_stable(self):
         from elasticsearch import Elasticsearch
 
         es_module = importlib.import_module("app.es_client")
-        es_module.ensure_index()
-        event = self._create_event()
-        self._mark_outbox_dispatched(event.id, "PROCESS_EVENT")
-        self._mark_outbox_dispatched(event.id, "PUBLISH_EVENT")
-        self.db.add(
-            self.models.OutboxMessage(
-                event_id=event.id,
-                kind="INDEX_EVENT",
-                dedupe_key=f"test-event:{event.id}:index",
-            )
+        application_index = es_module.INDEX_NAME
+        disposable_index = f"lighthouse-test-events-{uuid4().hex}"
+        self.assertFalse(
+            es_module.es_client.indices.exists(index=disposable_index),
+            "Refusing to use an Elasticsearch index that already exists",
         )
-        self.db.commit()
 
-        unavailable = Elasticsearch(
-            "http://127.0.0.1:19201",
-            request_timeout=0.2,
-            max_retries=0,
-        )
-        try:
-            with patch.object(es_module, "es_client", unavailable), patch.object(
-                self.tasks, "SessionLocal", self.Session
-            ):
-                self.assertEqual(self.tasks.dispatch_outbox(), 0)
-        finally:
-            unavailable.close()
+        with patch.object(es_module, "INDEX_NAME", disposable_index):
+            try:
+                es_module.ensure_index()
+                event = self._create_event()
+                self._mark_outbox_dispatched(event.id, "PROCESS_EVENT")
+                self._mark_outbox_dispatched(event.id, "PUBLISH_EVENT")
+                self.db.add(
+                    self.models.OutboxMessage(
+                        event_id=event.id,
+                        kind="INDEX_EVENT",
+                        dedupe_key=f"test-event:{event.id}:index",
+                    )
+                )
+                self.db.commit()
 
-        index_message = self.db.query(self.models.OutboxMessage).filter_by(
-            event_id=event.id,
-            kind="INDEX_EVENT",
-        ).one()
-        self.assertEqual(index_message.status, "PENDING")
-        index_message.available_at = datetime.now(timezone.utc)
-        self.db.commit()
+                application_document_exists = (
+                    es_module.es_client.indices.exists(index=application_index)
+                    and es_module.es_client.exists(
+                        index=application_index,
+                        id=str(event.id),
+                    )
+                )
+                application_document = (
+                    es_module.es_client.get(
+                        index=application_index,
+                        id=str(event.id),
+                    )["_source"]
+                    if application_document_exists
+                    else None
+                )
 
-        with patch.object(self.tasks, "SessionLocal", self.Session):
-            self.assertEqual(self.tasks.dispatch_outbox(), 1)
+                unavailable = Elasticsearch(
+                    "http://127.0.0.1:19201",
+                    request_timeout=0.2,
+                    max_retries=0,
+                )
+                try:
+                    with patch.object(es_module, "es_client", unavailable), patch.object(
+                        self.tasks, "SessionLocal", self.Session
+                    ):
+                        self.assertEqual(self.tasks.dispatch_outbox(), 0)
+                finally:
+                    unavailable.close()
 
-        payload = self.tasks._event_payload(event)
-        es_module.index_event(event.id, payload)
-        es_module.es_client.indices.refresh(index=es_module.INDEX_NAME)
-        count = es_module.es_client.count(
-            index=es_module.INDEX_NAME,
-            query={"ids": {"values": [str(event.id)]}},
-        )["count"]
-        self.assertEqual(count, 1)
+                index_message = self.db.query(self.models.OutboxMessage).filter_by(
+                    event_id=event.id,
+                    kind="INDEX_EVENT",
+                ).one()
+                self.assertEqual(index_message.status, "PENDING")
+                index_message.available_at = datetime.now(timezone.utc)
+                self.db.commit()
 
-    @unittest.skipUnless(
-        os.getenv("LIGHTHOUSE_TEST_REDIS_URL"),
-        "Set LIGHTHOUSE_TEST_REDIS_URL to enable a real Celery worker test",
-    )
+                with patch.object(self.tasks, "SessionLocal", self.Session):
+                    self.assertEqual(self.tasks.dispatch_outbox(), 1)
+
+                payload = self.tasks._event_payload(event)
+                es_module.index_event(event.id, payload)
+                es_module.es_client.indices.refresh(index=disposable_index)
+                count = es_module.es_client.count(
+                    index=disposable_index,
+                    query={"ids": {"values": [str(event.id)]}},
+                )["count"]
+                self.assertEqual(count, 1)
+
+                self.assertEqual(
+                    es_module.es_client.indices.exists(index=application_index)
+                    and es_module.es_client.exists(
+                        index=application_index,
+                        id=str(event.id),
+                    ),
+                    application_document_exists,
+                    "The integration test must not add or replace a document "
+                    "in the application index",
+                )
+                if application_document_exists:
+                    self.assertEqual(
+                        es_module.es_client.get(
+                            index=application_index,
+                            id=str(event.id),
+                        )["_source"],
+                        application_document,
+                    )
+            finally:
+                if es_module.es_client.indices.exists(index=disposable_index):
+                    es_module.es_client.indices.delete(index=disposable_index)
+
     def test_real_celery_worker_processes_dispatched_event(self):
+        import redis
+
         database_url = make_url(os.environ["LIGHTHOUSE_TEST_POSTGRES_URL"])
+        queue_name = f"lighthouse-test-{uuid4().hex}"
         worker_database_url = database_url.update_query_dict(
             {"options": f"-csearch_path={self.schema}"}
         ).render_as_string(hide_password=False)
@@ -610,14 +699,63 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
                 "ELASTICSEARCH_URL": TEST_ES_URL,
             }
         )
-        with tempfile.TemporaryDirectory(
-            prefix="lighthouse-worker-metrics-"
-        ) as multiprocess_dir:
-            worker_environment["PROMETHEUS_MULTIPROC_DIR"] = multiprocess_dir
-            worker_environment["PROMETHEUS_WORKER_PORT"] = "18001"
-            self._run_worker_processing_check(worker_environment)
+        parsed_worker_database_url = make_url(worker_database_url)
+        self.assertEqual(parsed_worker_database_url.database, "lighthouse_stage3_review")
+        self.assertIn(parsed_worker_database_url.host, ("localhost", "127.0.0.1"))
+        self.assertEqual(parsed_worker_database_url.port, 5433)
+        self.assertEqual(parsed_worker_database_url.username, "lighthouse_user")
+        self.assertEqual(
+            parsed_worker_database_url.query["options"],
+            f"-csearch_path={self.schema}",
+        )
+        self.assertEqual(worker_environment["REDIS_URL"], TEST_REDIS_URL)
+        self.assertEqual(worker_environment["ELASTICSEARCH_URL"], TEST_ES_URL)
 
-    def _run_worker_processing_check(self, worker_environment):
+        redis_client = redis.Redis.from_url(TEST_REDIS_URL)
+        queue_binding_key = f"_kombu.binding.{queue_name}"
+        queue_keys = list(redis_client.scan_iter(match=f"{queue_name}*"))
+        queue_namespace_is_new = not queue_keys and not redis_client.exists(
+            queue_binding_key
+        )
+        try:
+            self.assertTrue(
+                queue_namespace_is_new,
+                "Refusing to use a pre-existing Redis queue namespace",
+            )
+            with tempfile.TemporaryDirectory(
+                prefix="lighthouse-worker-metrics-"
+            ) as multiprocess_dir:
+                worker_environment["PROMETHEUS_MULTIPROC_DIR"] = multiprocess_dir
+                with socket.socket() as metrics_socket:
+                    metrics_socket.bind(("127.0.0.1", 0))
+                    metrics_port = metrics_socket.getsockname()[1]
+                worker_environment["PROMETHEUS_WORKER_PORT"] = str(metrics_port)
+
+                previous_queue = self.tasks.celery_app.conf.task_default_queue
+                self.tasks.celery_app.conf.task_default_queue = queue_name
+                try:
+                    self._run_worker_processing_check(
+                        worker_environment,
+                        queue_name,
+                        metrics_port,
+                    )
+                finally:
+                    self.tasks.celery_app.conf.task_default_queue = previous_queue
+        finally:
+            if queue_namespace_is_new:
+                queue_keys = list(redis_client.scan_iter(match=f"{queue_name}*"))
+                if redis_client.exists(queue_binding_key):
+                    queue_keys.append(queue_binding_key)
+                if queue_keys:
+                    redis_client.delete(*queue_keys)
+            redis_client.close()
+
+    def _run_worker_processing_check(
+        self,
+        worker_environment,
+        queue_name,
+        metrics_port,
+    ):
         worker = subprocess.Popen(
             [
                 sys.executable,
@@ -626,6 +764,8 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
                 "-A",
                 "app.celery_app",
                 "worker",
+                "--queues",
+                queue_name,
                 "--pool=solo",
                 "--loglevel=WARNING",
                 "--without-gossip",
@@ -645,13 +785,19 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
                 if worker.poll() is not None:
                     output = worker.communicate()[0]
                     self.fail(f"Celery worker exited during startup:\n{output[-4000:]}")
-                if self.tasks.process_event.app.control.ping(timeout=0.5):
-                    ready = True
-                    break
+                try:
+                    with urlopen(
+                        f"http://127.0.0.1:{metrics_port}/metrics",
+                        timeout=0.5,
+                    ):
+                        ready = True
+                        break
+                except OSError:
+                    pass
                 time.sleep(0.25)
             self.assertTrue(ready, "Disposable Celery worker did not become ready")
 
-            event = self._create_event()
+            event = self._create_event_not_in_application_schema()
             self._mark_outbox_dispatched(event.id, "PUBLISH_EVENT")
             with patch.object(self.tasks, "SessionLocal", self.Session):
                 self.assertEqual(self.tasks.dispatch_outbox(), 1)
@@ -663,25 +809,28 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
                     break
                 time.sleep(0.2)
             self.assertEqual(event.processing_status, "PROCESSED")
-            with urlopen("http://127.0.0.1:18001/metrics", timeout=3) as response:
+            with urlopen(
+                f"http://127.0.0.1:{metrics_port}/metrics",
+                timeout=3,
+            ) as response:
                 metrics = response.read().decode()
             self.assertIn("lighthouse_events_processed_total", metrics)
             self.assertNotRegex(metrics, r"user_id=|event_id=")
         finally:
-            worker.terminate()
+            if worker.poll() is None:
+                worker.terminate()
             try:
                 worker.communicate(timeout=10)
             except subprocess.TimeoutExpired:
                 worker.kill()
                 worker.communicate(timeout=5)
 
-    @unittest.skipUnless(
-        os.getenv("LIGHTHOUSE_TEST_REDIS_URL"),
-        "Set LIGHTHOUSE_TEST_REDIS_URL to enable process-termination recovery test",
-    )
+
+
     def test_terminated_processing_process_is_recovered(self):
         event = self._create_event()
         event_id = event.id
+        user_id = event.user_id
         self._mark_outbox_dispatched(event.id, "PROCESS_EVENT")
         self._mark_outbox_dispatched(event.id, "PUBLISH_EVENT")
         self.db.close()
@@ -704,18 +853,21 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
             self.tasks.process_event(event_id)
 
         process = context.Process(target=blocked_processor)
-        process.start()
         try:
+            process.start()
             self.assertTrue(
                 entered_rules.wait(timeout=15),
                 "processor did not enter the event-processing transaction",
             )
         finally:
-            process.terminate()
-            process.join(timeout=10)
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=5)
+            if process.pid is not None:
+                if process.is_alive():
+                    process.terminate()
+                process.join(timeout=10)
+                if process.is_alive():
+                    process.kill()
+                    process.join(timeout=5)
+                process.close()
 
         self.db = self.Session()
         event = self.db.query(self.models.Event).filter_by(id=event_id).one()
@@ -733,16 +885,71 @@ class TestEventPipelinePostgresConcurrency(unittest.TestCase):
 
         self.db.refresh(event)
         self.assertEqual(event.processing_status, "FAILED")
+        retry_message = self.db.query(self.models.OutboxMessage).filter_by(
+            event_id=event.id,
+            kind="PROCESS_EVENT",
+            dedupe_key=f"event:{event.id}:process:1",
+        ).one()
+        self.assertEqual(retry_message.status, "PENDING")
+        retry_time = datetime.now(timezone.utc) - timedelta(seconds=1)
+        event.next_retry_at = retry_time
+        retry_message.available_at = retry_time
+        self.db.commit()
+
+        def create_single_alert(db, event, commit):
+            self.assertFalse(commit)
+            alert = self.models.Alert(
+                user_id=event.user_id,
+                alert_type=self.models.AlertType.API_ABUSE,
+                severity=self.models.AlertSeverity.HIGH,
+                source_identifier=event.source,
+                description="recovered integration test alert",
+            )
+            db.add(alert)
+            db.flush()
+            return [alert]
+
+        with patch.object(
+            self.tasks, "SessionLocal", self.Session
+        ), patch.object(self.tasks, "run_all_rules", side_effect=create_single_alert):
+            self.assertTrue(self.tasks.process_event(event_id))
+            self.assertFalse(self.tasks.process_event(event_id))
+
+        self.db.refresh(event)
+        self.assertEqual(event.processing_status, "PROCESSED")
+        self.assertEqual(event.processing_attempts, 2)
+        self.assertEqual(
+            self.db.query(self.models.Alert)
+            .filter_by(user_id=user_id)
+            .count(),
+            1,
+        )
         self.assertEqual(
             self.db.query(self.models.OutboxMessage)
             .filter_by(
                 event_id=event.id,
-                kind="PROCESS_EVENT",
-                dedupe_key=f"event:{event.id}:process:1",
+                kind="INDEX_EVENT",
+                dedupe_key=f"event:{event.id}:index",
             )
             .count(),
             1,
         )
+
+    def _create_event_not_in_application_schema(self):
+        while True:
+            event = self._create_event()
+            with self.admin_engine.connect() as connection:
+                application_table_exists = connection.execute(
+                    text("SELECT to_regclass('public.events') IS NOT NULL")
+                ).scalar_one()
+                if not application_table_exists:
+                    return event
+                collision = connection.execute(
+                    text("SELECT EXISTS (SELECT 1 FROM public.events WHERE id = :id)"),
+                    {"id": event.id},
+                ).scalar_one()
+            if not collision:
+                return event
 
 if __name__ == "__main__":
     unittest.main()
