@@ -4,6 +4,7 @@ import sys
 import unittest
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import call
 from unittest.mock import patch
 
 from elastic_transport import ConnectionError
@@ -64,6 +65,7 @@ class TestElasticsearchStartup(unittest.TestCase):
     def setUp(self):
         self.es_module = _load_es_client()
         self.client = self.es_module.es_client
+        self.client.options.return_value = self.client
 
     def test_index_initialization_succeeds_immediately(self):
         self.client.indices.exists.return_value = True
@@ -71,7 +73,38 @@ class TestElasticsearchStartup(unittest.TestCase):
         self.es_module.ensure_index()
 
         self.client.indices.exists.assert_called_once()
+        self.client.options.assert_called_once_with(request_timeout=5.0)
         self.client.indices.create.assert_not_called()
+
+    def test_index_creation_uses_options_for_both_request_timeouts(self):
+        self.client.indices.exists.return_value = False
+
+        with patch.object(self.es_module.time, "monotonic", return_value=2.0):
+            self.es_module._ensure_index_once(deadline=3.0)
+
+        self.assertEqual(
+            self.client.options.call_args_list,
+            [
+                call(request_timeout=1.0),
+                call(request_timeout=1.0),
+            ],
+        )
+        self.client.indices.exists.assert_called_once_with(
+            index=self.es_module.INDEX_NAME
+        )
+        self.client.indices.create.assert_called_once_with(
+            index=self.es_module.INDEX_NAME,
+            mappings={
+                "properties": {
+                    "source": {"type": "keyword"},
+                    "severity": {"type": "keyword"},
+                    "message": {"type": "text"},
+                    "timestamp": {"type": "date"},
+                    "user_id": {"type": "integer"},
+                    "metadata": {"type": "object"},
+                }
+            },
+        )
 
     def test_index_initialization_retries_transient_connection_error(self):
         self.client.indices.exists.side_effect = [

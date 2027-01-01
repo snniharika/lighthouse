@@ -59,13 +59,14 @@ def _request_timeout_until(deadline: float) -> float:
 
 
 def _ensure_index_once(deadline: float) -> None:
-    if es_client.indices.exists(
-        index=INDEX_NAME,
-        request_timeout=_request_timeout_until(deadline),
-    ):
+    if es_client.options(
+        request_timeout=_request_timeout_until(deadline)
+    ).indices.exists(index=INDEX_NAME):
         return
 
-    es_client.indices.create(
+    es_client.options(
+        request_timeout=_request_timeout_until(deadline)
+    ).indices.create(
         index=INDEX_NAME,
         mappings={
             "properties": {
@@ -77,7 +78,6 @@ def _ensure_index_once(deadline: float) -> None:
                 "metadata": {"type": "object"},
             }
         },
-        request_timeout=_request_timeout_until(deadline),
     )
 
 
