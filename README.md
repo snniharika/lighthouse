@@ -516,6 +516,10 @@ represents an IP only when producers populate it with an address. The event
 type is carried in metadata by the Fluent Bit integration; other producers
 may omit it.
 
+### Kibana Dashboard
+
+Lighthouse includes an exported Kibana dashboard with visualizations for event volume, severity, event types and source IP addresses. To import the dashboard and its saved objects, follow the [Kibana Setup Guide](docs/KIBANA_SETUP.md).
+
 ## Configuration
 
 See the [configuration reference](docs/CONFIGURATION.md) for required and
