@@ -7,6 +7,7 @@ import { AlertsPage } from "./pages/AlertsPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { EventsPage } from "./pages/EventsPage";
 import { LoginPage } from "./pages/LoginPage";
+import { ObservabilityPage } from "./pages/ObservabilityPage";
 import { RegisterPage } from "./pages/RegisterPage";
 import { SearchPage } from "./pages/SearchPage";
 
@@ -35,6 +36,7 @@ export default function App() {
                 <Route path="/events" element={<EventsPage />} />
                 <Route path="/alerts" element={<AlertsPage />} />
                 <Route path="/search" element={<SearchPage />} />
+                <Route path="/observability" element={<ObservabilityPage />} />
               </Route>
             </Route>
             <Route path="*" element={<Navigate to="/" replace />} />

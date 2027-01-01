@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Command,
+  Gauge,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -25,6 +26,7 @@ const navigation = [
   { label: "Events", path: "/events", icon: Activity },
   { label: "Alerts", path: "/alerts", icon: Bell },
   { label: "Search", path: "/search", icon: Search },
+  { label: "Observability", path: "/observability", icon: Gauge },
 ];
 
 const titles: Record<string, string> = {
@@ -32,6 +34,7 @@ const titles: Record<string, string> = {
   "/events": "Events",
   "/alerts": "Alerts",
   "/search": "Search",
+  "/observability": "Observability",
 };
 
 export function AppLayout() {
