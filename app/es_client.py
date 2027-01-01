@@ -55,6 +55,10 @@ def ensure_index():
 
                 "user_id": {
                     "type": "integer"
+                },
+
+                "metadata": {
+                    "type": "object"
                 }
 
             }

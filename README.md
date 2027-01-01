@@ -13,6 +13,8 @@ analysis.
 
 See [the architecture guide](app/docs/ARCHITECTURE.md) for verified component
 responsibilities, processing and delivery state, recovery, and trade-offs.
+See the [Fluent Bit integration guide](fluent-bit/README.md) for the collector
+setup, secure credentials, Ubuntu journal access, and end-to-end verification.
 
 ## Features
 
@@ -25,6 +27,8 @@ responsibilities, processing and delivery state, recovery, and trade-offs.
 - Administrator-only dead-letter inspection and audited redrive.
 - Bearer-authenticated, user-specific event and alert WebSocket streams.
 - PostgreSQL event storage and Elasticsearch event indexing/search.
+- Host-based Fluent Bit collection of Linux SSH authentication events through
+  the existing authenticated event pipeline.
 - API and worker Prometheus metrics, with provisioned Grafana dashboard and
   Prometheus datasource.
 - Docker Compose development stack, including Flower, Kibana, and monitoring.
@@ -44,7 +48,8 @@ responsibilities, processing and delivery state, recovery, and trade-offs.
 
 ## Event-processing flow
 
-1. A user authenticates and submits an event to the API.
+1. A user authenticates and submits an event to the API, or a configured
+   Fluent Bit collector submits a batch for its server-assigned owner.
 2. The API validates the payload and atomically persists the event plus
    `PROCESS_EVENT` and `PUBLISH_EVENT` outbox records in PostgreSQL.
 3. Celery Beat schedules the outbox dispatcher. The dispatcher claims available
@@ -181,6 +186,12 @@ change it. For a trusted benchmark environment, choose a limit high enough for
 the requested workload (for example, `12000` for 10,000 events in a minute).
 Keep normal-use limits in place outside controlled tests.
 
+Fluent Bit machine authentication is optional and disabled unless both
+`FLUENT_BIT_INGEST_TOKEN` and `FLUENT_BIT_INGEST_USER_ID` are set. Configure
+them together; the user ID is the collector's fixed event owner, never a
+payload-controlled value. See the [integration guide](fluent-bit/README.md)
+for token generation and local deployment.
+
 The application also supports the following optional pipeline settings. Values
 shown are the defaults; all integer settings must be positive. The outbox lease
 must exceed the network-operation timeout.
@@ -213,7 +224,7 @@ Elasticsearch search is also filtered by the authenticated user's ID.
 |---|---|---|
 | `POST` | `/auth/register` | Register a user |
 | `POST` | `/auth/login` | Exchange form credentials for an access token |
-| `POST` | `/events/ingest` | Authenticated event ingestion |
+| `POST` | `/events/ingest` | JWT-authenticated event ingestion or configured Fluent Bit collector ingestion |
 | `GET` | `/events` | List the caller's events; optional severity, source, time-range, and pagination filters |
 | `GET` | `/events/search` | Search the caller's indexed events in Elasticsearch; optional `q`, severity, and limit |
 | `GET` | `/events/{event_id}` | Retrieve one of the caller's events |

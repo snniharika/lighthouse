@@ -12,11 +12,14 @@ from sqlalchemy.orm import Session
 
 from datetime import datetime
 from app.crud.events import create_event
+from app.crud.events import create_events
 from app.crud.events import get_events_by_user
 from app.crud.events import get_event_by_id
 from app.dependencies import get_db
 from app.dependencies import get_current_user
+from app.dependencies import get_event_ingestion_user
 from app.schemas.schemas import EventCreate
+from app.schemas.schemas import EventBatch
 from app.schemas.schemas import EventResponse
 from app.pipeline_metrics import EVENTS_ACCEPTED
 
@@ -27,27 +30,38 @@ router = APIRouter(
 
 @router.post(
     "/ingest",
-    response_model=EventResponse,
+    response_model=EventResponse | list[EventResponse],
     status_code=status.HTTP_202_ACCEPTED,
 )
 @limiter.limit(f"{EVENT_INGEST_RATE_LIMIT_PER_MINUTE}/minute")
 async def ingest_event(
     request: Request,
-    event_data: EventCreate,
+    event_data: EventCreate | EventBatch,
     db: Session = Depends(get_db),
-    current_user=Depends(
-        get_current_user
-    ),
+    current_user=Depends(get_event_ingestion_user),
 ):
-    event = create_event(
+    is_batch = isinstance(event_data, list)
+    if not is_batch:
+        event = create_event(
+            db=db,
+            source=event_data.source,
+            severity=event_data.severity,
+            message=event_data.message,
+            user_id=current_user.id,
+            timestamp=getattr(event_data, "timestamp", None),
+            metadata=getattr(event_data, "metadata", None),
+            idempotency_key=getattr(event_data, "idempotency_key", None),
+        )
+        EVENTS_ACCEPTED.inc()
+        return event
+
+    events = create_events(
         db=db,
-        source=event_data.source,
-        severity=event_data.severity,
-        message=event_data.message,
+        events=[event.model_dump() for event in event_data],
         user_id=current_user.id,
     )
-    EVENTS_ACCEPTED.inc()
-    return event
+    EVENTS_ACCEPTED.inc(len(events))
+    return events
 
 
 

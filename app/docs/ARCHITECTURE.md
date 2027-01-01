@@ -14,7 +14,7 @@ notifications, not durable storage.
 
 ```mermaid
 flowchart LR
-    U[Authenticated API client] --> API[FastAPI]
+    U[Authenticated API client or assigned Fluent Bit collector] --> API[FastAPI]
     API -->|event + PROCESS_EVENT + PUBLISH_EVENT| PG[(PostgreSQL)]
     BEAT[Celery Beat] -->|dispatch every second| DISP[Outbox dispatcher]
     PG --> DISP
@@ -61,6 +61,15 @@ time validity, and subject shape. The request dependency then loads the user
 from PostgreSQL; a deleted account cannot continue using an otherwise valid
 token.
 
+`POST /events/ingest` also accepts a dedicated
+`X-Lighthouse-Ingestion-Token` credential when both
+`FLUENT_BIT_INGEST_TOKEN` and `FLUENT_BIT_INGEST_USER_ID` are configured.
+The token is compared in constant time and is never logged. This credential is
+accepted only by ingestion; it cannot read events, alerts, or WebSockets.
+Collector ownership is loaded from the server-configured user ID, not from the
+event body. An absent pair disables collector authentication; configuring
+only one value or a token shorter than 32 bytes prevents application startup.
+
 Both WebSocket paths (`/ws/stream` and `/ws/alerts`) read the bearer token from
 the Authorization header. They verify the token and confirm the current user
 in a short-lived database session, closing that session before accepting the
@@ -89,18 +98,27 @@ There are no global event or alert WebSocket subscriptions.
 
 ## 5. Event ingestion and PostgreSQL persistence
 
-`POST /events/ingest` requires an authenticated user and validates the payload
-against the event request schema. The API inserts the event with
+`POST /events/ingest` requires an authenticated user or the configured
+collector credential and validates the payload against the event request
+schema. A single event or a Fluent Bit JSON batch is accepted; the batch is
+validated and persisted atomically. The API inserts each new event with
 `PENDING` processing state, then inserts its `PROCESS_EVENT` and
 `PUBLISH_EVENT` outbox rows in the same PostgreSQL transaction. The transaction
 commits before the API returns `202 Accepted`. The API does not directly
 publish the event to Redis or enqueue the processing task.
 
 The event record contains its owner, source, severity, message, event timestamp,
+optional JSON metadata, and optional per-owner ingestion idempotency key,
 processing status, retry counters, next retry time, processing token/lease,
 processed timestamp, and last sanitized processing error. Foreign keys and
 constraints protect ownership and allowed processing states. Event reads and
 searches remain user-scoped.
+
+The Fluent Bit journal cursor is used as the idempotency key. A retried record
+for the same configured user returns the existing event and does not add
+duplicate outbox work. The unique index is scoped by `user_id`, so one user's
+cursor cannot suppress another user's event. Producers without a stable key
+retain the original at-least-once behavior.
 
 ## 6. Transactional outbox architecture
 
@@ -292,7 +310,10 @@ The API exposes FastAPI HTTP metrics and pipeline metrics at `/metrics`.
 Workers expose aggregate Prometheus metrics on internal port `8001`, scraped
 over the Compose network. Metrics cover accepted/processed events, processing
 latency, outbox dispatch, retries, recovery, dead letters, and external
-dependency failures. Labels are bounded state or pipeline names and do not
+dependency failures. Invalid or missing event-ingestion credentials increment
+the bounded `lighthouse_ingestion_auth_failures_total` counter. FastAPI's
+request metrics also expose rejected and malformed HTTP requests without
+recording payload values. Labels are bounded state or pipeline names and do not
 contain user IDs, event IDs, or payloads. Database-backed outbox gauges are
 unavailable when PostgreSQL cannot be queried.
 
@@ -356,6 +377,9 @@ management.
   outbox or a substitute for reading events/alerts from their APIs.
 - **Stable Elasticsearch IDs:** retries overwrite the same indexed document,
   while the SQL record remains authoritative.
+- **Collector replay handling:** journal cursor keys suppress duplicate API
+  submissions for a given event owner; downstream side effects still follow
+  the outbox's documented retry and duplicate-delivery behavior.
 - **Asynchronous processing:** event ingestion returns after the database
   transaction rather than waiting for detection, indexing, or client delivery.
 - **Operational visibility:** metrics expose bounded aggregates without
@@ -368,6 +392,7 @@ management.
 ## 17. Related documentation
 
 - [Project setup, API, and benchmark summary](../../README.md)
+- [Fluent Bit Linux authentication log integration](../../fluent-bit/README.md)
 - [Stage 4 baseline](../../benchmarks/results/stage4_baseline.md)
 - [Stage 5 burst benchmark](../../benchmarks/results/stage5_burst_10000.md)
 - [Stage 5 sustained-load benchmark](../../benchmarks/results/stage5_sustained_load.md)
