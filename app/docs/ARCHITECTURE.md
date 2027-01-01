@@ -61,6 +61,12 @@ time validity, and subject shape. The request dependency then loads the user
 from PostgreSQL; a deleted account cannot continue using an otherwise valid
 token.
 
+Registration and login are public. Normal protected HTTP endpoints require a
+valid bearer JWT. The health checks (`/health/ready`, `/health/redis`) and
+metrics endpoint (`/metrics`) do not require JWT authentication. Event
+ingestion is the exception among protected application operations: it accepts
+either a bearer JWT or the configured collector credential described below.
+
 `POST /events/ingest` also accepts a dedicated
 `X-Lighthouse-Ingestion-Token` credential when both
 `FLUENT_BIT_INGEST_TOKEN` and `FLUENT_BIT_INGEST_USER_ID` are configured.
@@ -70,12 +76,17 @@ Collector ownership is loaded from the server-configured user ID, not from the
 event body. An absent pair disables collector authentication; configuring
 only one value or a token shorter than 32 bytes prevents application startup.
 
-Both WebSocket paths (`/ws/stream` and `/ws/alerts`) read the bearer token from
-the Authorization header. They verify the token and confirm the current user
-in a short-lived database session, closing that session before accepting the
-socket or subscribing to Redis. Missing, invalid, expired, malformed, or
-deleted-user credentials are rejected before acceptance and subscription.
-Tokens in query parameters are not supported.
+Both WebSocket paths (`/ws/stream` and `/ws/alerts`) accept a normal access JWT
+in the `Authorization: Bearer` header. Access JWTs are not accepted as
+query-parameter credentials. The browser frontend instead obtains an opaque
+ticket by making an authenticated `POST /auth/ws-ticket` request, then passes
+the ticket as the WebSocket `ticket` query parameter. A ticket expires after
+30 seconds and is consumed once from Redis; it is not an access JWT.
+
+For either authentication path, Lighthouse confirms the current user in a
+short-lived database session before subscribing to Redis. Missing, invalid,
+expired, malformed, replayed, or deleted-user credentials are rejected before
+the socket subscribes.
 
 ## 4. Tenant isolation
 
@@ -327,8 +338,18 @@ re-armed after commit.
 
 Grafana provisions its Prometheus datasource and Lighthouse Event Pipeline
 dashboard from `grafana/provisioning/` and `grafana/dashboards/`.
-Prometheus/Grafana monitor Lighthouse operations; Elasticsearch/Kibana
-support security-event search and exploration.
+Prometheus scrapes only `api:8000/metrics` (`lighthouse-api`) and
+`celery_worker:8001/metrics` (`lighthouse-celery-worker`), both at `/metrics`.
+The worker endpoint is exposed only inside the Compose network. The supplied
+dashboard is **Lighthouse Event Pipeline** with UID
+`lighthouse-event-pipeline`; the Prometheus datasource UID is
+`lighthouse-prometheus`.
+
+These are API and worker application metrics. The current Prometheus
+configuration does not independently scrape PostgreSQL, Redis, Elasticsearch,
+Kibana, or host-level metrics. It does not configure independent health probes
+for those services. Kibana's local endpoint and manual data-view setup are
+documented in the [root README](../../README.md#kibana-discover).
 
 ## 14. Readiness and failure behavior
 
@@ -392,6 +413,7 @@ management.
 ## 17. Related documentation
 
 - [Project setup, API, and benchmark summary](../../README.md)
+- [Environment-variable reference](../../docs/CONFIGURATION.md)
 - [Fluent Bit Linux authentication log integration](../../fluent-bit/README.md)
 - [Stage 4 baseline](../../benchmarks/results/stage4_baseline.md)
 - [Stage 5 burst benchmark](../../benchmarks/results/stage5_burst_10000.md)
